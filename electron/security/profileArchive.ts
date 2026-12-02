@@ -2,7 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { deriveSubkeyAndNonce, SecretKeyBuffer } from './cryptoVault.ts';
+import {
+  aeadOpenRaw,
+  aeadSealRaw,
+  deriveSubkeyAndNonce,
+  SecretKeyBuffer,
+} from './cryptoVault.ts';
 
 // ============================================================================
 // BrowseNest .bnvault Encrypted Profile Container (Streaming Chunked AEAD)
@@ -184,9 +189,6 @@ export async function sealProfileDirectoryToVault(
       );
 
       try {
-        const cipher = crypto.createCipheriv('chacha20-poly1305', subkey, nonce, {
-          authTagLength: 16,
-        });
         const aad = Buffer.allocUnsafe(4 + 16 + 4 + 1 + 4);
         BNV_MAGIC.copy(aad, 0);
         archiveSalt.copy(aad, 4);
@@ -194,9 +196,12 @@ export async function sealProfileDirectoryToVault(
         aad.writeUInt8(isFinal, 24);
         aad.writeUInt32BE(plainChunk.length, 25);
 
-        cipher.setAAD(aad, { plaintextLength: plainChunk.length });
-        const cipherChunk = Buffer.concat([cipher.update(plainChunk), cipher.final()]);
-        const tag = cipher.getAuthTag();
+        const { ciphertext: cipherChunk, tag } = aeadSealRaw(
+          subkey,
+          nonce,
+          plainChunk,
+          aad,
+        );
 
         const chunkHeader = Buffer.allocUnsafe(9 + 16);
         chunkHeader.writeUInt32BE(plainChunk.length, 0);
@@ -290,9 +295,6 @@ export async function unsealVaultToProfileDirectory(
     );
 
     try {
-      const decipher = crypto.createDecipheriv('chacha20-poly1305', subkey, nonce, {
-        authTagLength: 16,
-      });
       const aad = Buffer.allocUnsafe(4 + 16 + 4 + 1 + 4);
       BNV_MAGIC.copy(aad, 0);
       archiveSalt.copy(aad, 4);
@@ -300,10 +302,7 @@ export async function unsealVaultToProfileDirectory(
       aad.writeUInt8(isFinal, 24);
       aad.writeUInt32BE(plainLen, 25);
 
-      decipher.setAAD(aad, { plaintextLength: plainLen });
-      decipher.setAuthTag(tag);
-
-      const decrypted = Buffer.concat([decipher.update(cipherChunk), decipher.final()]);
+      const decrypted = aeadOpenRaw(subkey, nonce, cipherChunk, tag, aad);
       if (decrypted.length !== plainLen) {
         throw new Error('Chunk length mismatch during .bnvault authentication');
       }

@@ -11,7 +11,8 @@
     "build:electron": "esbuild electron/main.ts electron/preload.ts --bundle --platform=node --format=cjs --target=node22 --external:electron --outdir=dist-electron --out-extension:.js=.cjs",
     "build": "npm run build:renderer && npm run build:electron",
     "start": "npm run build && electron .",
-    "test": "node --experimental-strip-types tests/security-suite.test.ts"
+    "test": "node --experimental-strip-types tests/security-suite.test.ts",
+    "build:test-electron": "esbuild tests/security-suite.test.ts --bundle --platform=node --format=cjs --target=node22 --outfile=dist-electron/security-suite.cjs"
   },
   "dependencies": {
     "@noble/hashes": "^1.7.1",

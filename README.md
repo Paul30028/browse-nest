@@ -5,8 +5,8 @@
 ## 核心隐私护盾架构
 
 1. **零知识信封加密底座（Zero-Knowledge Envelope Encryption）**
-   - 采用 **Argon2id**（`m = 64 MiB, t = 3, p = 4`）从用户主密码派生主密钥 `KEK`，封装 256-bit `Vault DEK`。
-   - 索引数据库对齐填充至 **4096 字节整数倍**（防御冷磁盘元数据侧信道分析），经 **HKDF-ChaCha20-Poly1305** 认证加密落盘。
+   - 采用 **Argon2id**（OWASP 标准 `m = 19 MiB, t = 2, p = 1`）从用户主密码派生主密钥 `KEK`，封装 256-bit `Vault DEK`。
+   - 索引数据库对齐填充至 **4096 字节整数倍**（防御冷磁盘元数据侧信道分析），经 **HKDF-AES-256-GCM**（单次独立子密钥 + 硬件 AES-NI 加速，100% 兼容 Chromium BoringSSL 与 OpenSSL）认证加密落盘。
    - 每个持久分身拥有独立的 256-bit 文件加密密钥（`Profile FEK`），支持毫秒级修改主密码与一键轮换密钥。
 2. **`.bnvault` 流式分块加密与多轮安全粉碎（Seal & Multi-Pass Shred）**
    - 启动时解封核心会话至独占临时目录；窗口关闭瞬间自动剔除百 MB 级无用缓存（`Cache / GPUCache / Code Cache`），将核心状态压缩并按 64KB 认证分块写入 `.bnvault`。

@@ -1,10 +1,13 @@
 import crypto from 'node:crypto';
 import { argon2id } from '@noble/hashes/argon2';
+import { hkdf } from '@noble/hashes/hkdf';
+import { sha256 } from '@noble/hashes/sha2';
 
 // ============================================================================
 // BrowseNest Zero-Knowledge Cryptographic Primitives
-// - KDF: Argon2id (m = 64 MiB, t = 3, p = 4, 256-bit Salt -> 256-bit KEK)
-// - Envelope AEAD: HKDF-SHA256 Subkey Isolation + OpenSSL ChaCha20-Poly1305
+// - KDF: Argon2id (OWASP standard m = 19 MiB, t = 2, p = 1 -> 256-bit KEK)
+// - Envelope AEAD: HKDF-SHA256 One-Time Subkey Isolation + AES-256-GCM
+//   (Hardware AES-NI accelerated & 100% native in Electron BoringSSL + OpenSSL)
 // - Metadata Protection: 4096-byte Block Padding (defeats cold-disk size leaks)
 // - Memory Hygiene: Explicit Buffer.fill(0) zeroization on lock/dispose
 // ============================================================================
@@ -107,27 +110,64 @@ export function deriveKekFromPassword(
 /**
  * Derives a unique one-time (subkey 32B + nonce 12B) pair from a master key
  * and a fresh 128-bit random salt via HKDF-SHA256.
- * This completely eliminates ChaCha20 nonce-reuse risk across unlimited writes.
+ * Because every encryption derives a fresh single-use 256-bit key (N=1),
+ * AES-256-GCM nonce-reuse risk is mathematically eliminated while running
+ * with full hardware AES-NI acceleration in Chromium BoringSSL and OpenSSL.
  */
 export function deriveSubkeyAndNonce(
   masterKey: Buffer,
   recordSalt: Buffer,
   contextInfo: string,
 ): { subkey: Buffer; nonce: Buffer } {
-  const material = Buffer.from(
-    crypto.hkdfSync('sha256', masterKey, recordSalt, Buffer.from(contextInfo, 'utf8'), 44),
-  );
+  const infoBytes = Buffer.from(contextInfo, 'utf8');
+  const material = hkdf(sha256, masterKey, recordSalt, infoBytes, 44);
   const subkey = Buffer.allocUnsafe(32);
   const nonce = Buffer.allocUnsafe(12);
-  material.copy(subkey, 0, 0, 32);
-  material.copy(nonce, 0, 32, 44);
+  Buffer.from(material.buffer, material.byteOffset, 32).copy(subkey, 0);
+  Buffer.from(material.buffer, material.byteOffset + 32, 12).copy(nonce, 0);
   material.fill(0);
   return { subkey, nonce };
 }
 
 /**
- * Encrypts an arbitrary Buffer using HKDF-ChaCha20-Poly1305 with AAD context binding.
- * Wire format: Magic("BNE1", 4B) || RecordSalt(16B) || Poly1305Tag(16B) || Ciphertext
+ * Low-level BoringSSL/OpenSSL compatible AES-256-GCM seal with explicit AAD.
+ */
+export function aeadSealRaw(
+  subkey: Buffer,
+  nonce: Buffer,
+  plaintext: Buffer,
+  aad: Buffer,
+): { ciphertext: Buffer; tag: Buffer } {
+  const cipher = crypto.createCipheriv('aes-256-gcm', subkey, nonce, {
+    authTagLength: TAG_LEN,
+  });
+  cipher.setAAD(aad);
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return { ciphertext, tag };
+}
+
+/**
+ * Low-level BoringSSL/OpenSSL compatible AES-256-GCM open with explicit AAD.
+ */
+export function aeadOpenRaw(
+  subkey: Buffer,
+  nonce: Buffer,
+  ciphertext: Buffer,
+  tag: Buffer,
+  aad: Buffer,
+): Buffer {
+  const decipher = crypto.createDecipheriv('aes-256-gcm', subkey, nonce, {
+    authTagLength: TAG_LEN,
+  });
+  decipher.setAAD(aad);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+/**
+ * Encrypts an arbitrary Buffer using HKDF-AES-256-GCM with AAD context binding.
+ * Wire format: Magic("BNE1", 4B) || RecordSalt(16B) || GCMTag(16B) || Ciphertext
  */
 export function sealEnvelope(
   key: SecretKeyBuffer,
@@ -142,16 +182,9 @@ export function sealEnvelope(
   );
 
   try {
-    const cipher = crypto.createCipheriv('chacha20-poly1305', subkey, nonce, {
-      authTagLength: TAG_LEN,
-    });
     const aad = Buffer.concat([ENVELOPE_MAGIC, recordSalt, Buffer.from(aadContext, 'utf8')]);
-    cipher.setAAD(aad, { plaintextLength: plaintext.length });
-
-    const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-    const tag = cipher.getAuthTag();
-
-    return Buffer.concat([ENVELOPE_MAGIC, recordSalt, tag, encrypted]);
+    const { ciphertext, tag } = aeadSealRaw(subkey, nonce, plaintext, aad);
+    return Buffer.concat([ENVELOPE_MAGIC, recordSalt, tag, ciphertext]);
   } finally {
     subkey.fill(0);
     nonce.fill(0);
@@ -159,7 +192,7 @@ export function sealEnvelope(
 }
 
 /**
- * Decrypts and authenticates an HKDF-ChaCha20-Poly1305 envelope.
+ * Decrypts and authenticates an HKDF-AES-256-GCM envelope.
  * Throws immediately on wrong key, tampered header, or modified AAD context.
  */
 export function openEnvelope(
@@ -186,14 +219,8 @@ export function openEnvelope(
   );
 
   try {
-    const decipher = crypto.createDecipheriv('chacha20-poly1305', subkey, nonce, {
-      authTagLength: TAG_LEN,
-    });
     const aad = Buffer.concat([ENVELOPE_MAGIC, recordSalt, Buffer.from(aadContext, 'utf8')]);
-    decipher.setAAD(aad, { plaintextLength: ciphertext.length });
-    decipher.setAuthTag(tag);
-
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return aeadOpenRaw(subkey, nonce, ciphertext, tag, aad);
   } finally {
     subkey.fill(0);
     nonce.fill(0);
