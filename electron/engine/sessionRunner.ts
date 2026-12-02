@@ -16,6 +16,7 @@ import type {
   PrivacyProfile,
   ProxyEndpoint,
   SavedProxyNode,
+  SessionFeedbackEvent,
 } from '../../src/shared/types.ts';
 import { LocalProxyBridge, probeNetworkEnvironment } from '../network/proxyBridge.ts';
 import { SecretKeyBuffer } from '../security/cryptoVault.ts';
@@ -70,6 +71,8 @@ export interface SessionRunnerOptions {
   skipCdpAttach?: boolean;
   /** Optional test hook to invoke a JS mock browser via `node.exe <script> ...args` without shell:true */
   spawnOverride?: (exePath: string, args: string[]) => { command: string; args: string[] };
+  /** Callback invoked when a session finishes closing with explicit user-facing outcome */
+  onFeedback?: (ev: SessionFeedbackEvent) => void;
 }
 
 async function allocateFreeLoopbackPort(): Promise<number> {
@@ -603,6 +606,17 @@ export class SessionRunner {
       await secureShredDirectory(handle.runtimeDir).catch(() => {});
       this.sessions.delete(profile.id);
       this.onStateChange();
+      this.options.onFeedback?.({
+        id: `fb_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        profileId: profile.id,
+        profileName: profile.name,
+        isBurner: true,
+        outcome: 'cleaned',
+        message: `已清理：临时浏览「${profile.name}」的独立运行目录已覆写并移除。`,
+        downloadsNotice:
+          '提示：若期间有文件下载至系统「下载」目录，该文件仍会保留在原地，如需清除请手动删除。',
+        timestamp: Date.now(),
+      });
       return;
     }
 
@@ -647,6 +661,16 @@ export class SessionRunner {
       this.vault.removeCrashResidual(handle.info.runId);
       this.sessions.delete(profile.id);
       this.onStateChange();
+      this.options.onFeedback?.({
+        id: `fb_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        profileId: profile.id,
+        profileName: profile.name,
+        isBurner: false,
+        outcome: 'saved',
+        message: `已保存：常用空间「${profile.name}」已完成加密封存与完整性核验，临时运行目录已清理。`,
+        downloadsNotice: '提示：浏览器下载到系统「下载」目录的文件会继续保留。',
+        timestamp: Date.now(),
+      });
     } catch (sealErr) {
       const errMsg = sealErr instanceof Error ? sealErr.message : '磁盘写入异常';
       const reason = `自动加密封存未完成 (${errMsg})；原始运行目录与旧存档均完好保留为「待封存」，清理磁盘空间后可一键重试。`;
@@ -689,6 +713,16 @@ export class SessionRunner {
 
     this.sessions.delete(profile.id);
     this.onStateChange();
+    this.options.onFeedback?.({
+      id: `fb_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      profileId: profile.id,
+      profileName: profile.name,
+      isBurner: false,
+      outcome: 'pending_seal',
+      message: `待封存：「${profile.name}」未完成加密归档，原始目录已完整保留，解锁后可重试。`,
+      downloadsNotice: reason,
+      timestamp: Date.now(),
+    });
   }
 
   /**

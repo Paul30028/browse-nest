@@ -33,6 +33,7 @@ import type {
   CrashResidualItem,
   PublicPrivacyProfile,
   PublicVaultView,
+  SessionFeedbackEvent,
   VaultStatusSnapshot,
 } from './shared/types.ts';
 
@@ -83,6 +84,7 @@ export const App: React.FC = () => {
   const [newGroupName, setNewGroupName] = useState('');
 
   const [bannerError, setBannerError] = useState('');
+  const [lastFeedback, setLastFeedback] = useState<SessionFeedbackEvent | null>(null);
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
 
   const refreshAll = useCallback(async () => {
@@ -112,9 +114,13 @@ export const App: React.FC = () => {
       setVaultData(null);
       void window.browseNest.getVaultStatus().then(setStatus);
     });
+    const unsubFeedback = window.browseNest.onSessionFeedback((ev) => {
+      setLastFeedback(ev);
+    });
     return () => {
       unsubSessions();
       unsubLock();
+      unsubFeedback();
     };
   }, [refreshAll]);
 
@@ -506,7 +512,7 @@ export const App: React.FC = () => {
                 className="inline-flex items-center gap-1.5 pl-4 pr-3 py-2 rounded-l-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-bold transition cursor-pointer"
               >
                 <Flame className="w-3.5 h-3.5" />
-                一键阅后即焚
+                临时浏览
               </button>
               <button
                 type="button"
@@ -558,13 +564,39 @@ export const App: React.FC = () => {
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              新建持久隐私舱
+              新建常用空间
             </button>
           </div>
         </header>
 
-        {/* Alerts: Error & Pending-Seal / Needs-Inspection / External-Alive Recovery */}
+        {/* Alerts: Feedback, Error & Pending-Seal / Needs-Inspection / External-Alive Recovery */}
         <div className="px-7 pt-4 space-y-2.5">
+          {lastFeedback && (
+            <div
+              className={`rounded-xl border px-4 py-3 text-xs flex items-start justify-between gap-4 ${
+                lastFeedback.outcome === 'saved'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                  : lastFeedback.outcome === 'cleaned'
+                    ? 'border-violet-500/40 bg-violet-500/10 text-violet-200'
+                    : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+              }`}
+            >
+              <div>
+                <div className="font-semibold">{lastFeedback.message}</div>
+                <div className="text-[11px] opacity-85 mt-0.5">
+                  {lastFeedback.downloadsNotice}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLastFeedback(null)}
+                className="opacity-75 hover:opacity-100 shrink-0 cursor-pointer"
+              >
+                知道了
+              </button>
+            </div>
+          )}
+
           {bannerError && (
             <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200 flex items-center justify-between">
               <span>{bannerError}</span>

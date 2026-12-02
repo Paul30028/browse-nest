@@ -344,3 +344,14 @@ export interface KernelDownloadProgress {
   totalBytes: number;
   message: string;
 }
+
+export interface SessionFeedbackEvent {
+  id: string;
+  profileId: string;
+  profileName: string;
+  isBurner: boolean;
+  outcome: 'saved' | 'cleaned' | 'pending_seal';
+  message: string;
+  downloadsNotice: string;
+  timestamp: number;
+}

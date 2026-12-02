@@ -31,6 +31,7 @@ import type {
   SaveProxyNodeInput,
 } from './preload.ts';
 import { SecretKeyBuffer } from './security/cryptoVault.ts';
+import { KeyedAsyncMutex } from './security/profileMutex.ts';
 import {
   mergeNetworkConfigInput,
   mergeProxyEndpointSecret,
@@ -50,6 +51,7 @@ import { VaultManager } from './security/vaultManager.ts';
 let mainWindow: BrowserWindow | null = null;
 let vault: VaultManager;
 let runner: SessionRunner;
+const profileMutex = new KeyedAsyncMutex();
 let lastActivityAt = Date.now();
 let autoLockTimer: NodeJS.Timeout | null = null;
 let burnerKernelHintPath = '';
@@ -205,9 +207,19 @@ async function setupCoreServices(): Promise<void> {
     decryptSecret: (cipher) => Buffer.from(safeStorage.decryptString(cipher), 'hex'),
   });
 
-  runner = new SessionRunner(vault, () => {
-    broadcastSessions();
-  });
+  runner = new SessionRunner(
+    vault,
+    () => {
+      broadcastSessions();
+    },
+    {
+      onFeedback: (ev) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('event:sessionFeedback', ev);
+        }
+      },
+    },
+  );
 
   await vault.runStartupCrashGuard(runner.getActiveRunIds());
 
@@ -438,17 +450,19 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('profile:delete', async (_ev, profileId: string) => {
     touchUserActivity();
-    if (runner.isProfileRunning(profileId)) {
-      await runner.terminateSession(profileId);
-    }
-    const pending = vault.hasPendingResidualForProfile(profileId);
-    if (pending) {
-      await vault.resolveCrashResidual(pending.runId, 'shred_discard');
-    }
-    const state = vault.getState();
-    state.profiles = state.profiles.filter((p) => p.id !== profileId);
-    await secureShredFile(vault.getProfileVaultPath(profileId));
-    await vault.persistVaultState();
+    return profileMutex.runExclusive(profileId, async () => {
+      if (runner.isProfileRunning(profileId)) {
+        await runner.terminateSession(profileId);
+      }
+      const pending = vault.hasPendingResidualForProfile(profileId);
+      if (pending) {
+        await vault.resolveCrashResidual(pending.runId, 'shred_discard');
+      }
+      const state = vault.getState();
+      state.profiles = state.profiles.filter((p) => p.id !== profileId);
+      await secureShredFile(vault.getProfileVaultPath(profileId));
+      await vault.persistVaultState();
+    });
   });
 
   ipcMain.handle('profile:clone', async (_ev, profileId: string) => {
@@ -546,7 +560,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('session:launchProfile', async (_ev, profileId: string) => {
     touchUserActivity();
-    return runner.launchPersistentProfile(profileId);
+    return profileMutex.runExclusive(profileId, () =>
+      runner.launchPersistentProfile(profileId),
+    );
   });
 
   ipcMain.handle('session:launchBurner', async (_ev, req?: LaunchBurnerRequest) => {
@@ -620,15 +636,21 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('session:stop', async (_ev, profileId: string) => {
     touchUserActivity();
-    await runner.terminateSession(profileId);
+    return profileMutex.runExclusive(profileId, () =>
+      runner.terminateSession(profileId),
+    );
   });
 
   ipcMain.handle(
     'vault:resolveResidual',
     async (_ev, runId: string, action: 'recover_and_seal' | 'shred_discard') => {
       touchUserActivity();
-      await vault.resolveCrashResidual(runId, action);
-      return buildStatusSnapshot();
+      const target = vault.getCrashResiduals().find((r) => r.runId === runId);
+      const lockKey = target?.profileId || runId;
+      return profileMutex.runExclusive(lockKey, async () => {
+        await vault.resolveCrashResidual(runId, action);
+        return buildStatusSnapshot();
+      });
     },
   );
 

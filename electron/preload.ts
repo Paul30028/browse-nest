@@ -13,6 +13,7 @@ import type {
   PublicVaultView,
   SaveProfileInput,
   SecuritySettings,
+  SessionFeedbackEvent,
   VaultAuthMode,
   VaultStatusSnapshot,
 } from '../src/shared/types.ts';
@@ -116,6 +117,7 @@ export interface BrowseNestBridgeApi {
 
   // Real-time Events
   onSessionsChanged(cb: (sessions: ActiveSessionRuntime[]) => void): () => void;
+  onSessionFeedback(cb: (ev: SessionFeedbackEvent) => void): () => void;
   onVaultLocked(cb: () => void): () => void;
   onKernelDownloadProgress(cb: (progress: KernelDownloadProgress) => void): () => void;
 }
@@ -165,6 +167,11 @@ const api: BrowseNestBridgeApi = {
     const handler = (_ev: unknown, list: ActiveSessionRuntime[]) => cb(list);
     ipcRenderer.on('event:sessionsChanged', handler);
     return () => ipcRenderer.removeListener('event:sessionsChanged', handler);
+  },
+  onSessionFeedback: (cb) => {
+    const handler = (_ev: unknown, ev: SessionFeedbackEvent) => cb(ev);
+    ipcRenderer.on('event:sessionFeedback', handler);
+    return () => ipcRenderer.removeListener('event:sessionFeedback', handler);
   },
   onVaultLocked: (cb) => {
     const handler = () => cb();
