@@ -681,6 +681,27 @@ export const ProfileDrawer: React.FC<Props> = ({
                     />
                   </label>
                 ))}
+
+                {engine === 'chromium' && (
+                  <label className="flex items-start justify-between gap-3 text-xs text-amber-200/90 cursor-pointer pt-2 mt-2 border-t border-white/10">
+                    <div>
+                      <div className="font-medium">
+                        启用 CDP 调试协议脚本注入（默认关闭以兼容 Google 账号登录）
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        开启 `--remote-debugging-port` 会被 Google 登录判定为“浏览器不安全”。使用 `fingerprint-chromium` 内核时由 C++ 原生防指纹，无需开启此项。
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(fp.enableCdpInjection)}
+                      onChange={(e) =>
+                        setFp({ ...fp, enableCdpInjection: e.target.checked })
+                      }
+                      className="accent-amber-500 w-4 h-4 mt-0.5 shrink-0"
+                    />
+                  </label>
+                )}
               </div>
             </div>
           )}

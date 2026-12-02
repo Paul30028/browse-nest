@@ -112,6 +112,13 @@ export interface FingerprintConfig {
   sendGlobalPrivacyControl: boolean;
   stripTrackingParams: boolean;
   blockTrackers: boolean;
+  /**
+   * Optional CDP remote-debugging JS injection (default: false).
+   * Kept OFF by default so Google Accounts / banks / Cloudflare never flag
+   * `--remote-debugging-port` or JS prototype proxies as automated/unsafe.
+   * When using `fingerprint-chromium`, native C++ flags provide full stealth without CDP.
+   */
+  enableCdpInjection?: boolean;
 }
 
 export interface NetworkShieldConfig {

@@ -452,11 +452,21 @@ export class SessionRunner {
       } else {
         await this.writeHardenedChromiumPreferences(userDataDir, profile);
 
+        const isNativePrivacyChromium =
+          kernel.detectedType === 'fingerprint-chromium' ||
+          kernel.detectedType === 'ungoogled-chromium';
+        const useCdpInjection = Boolean(
+          profile.fingerprint.enableCdpInjection && !this.options.skipCdpAttach,
+        );
+
+        // Only mount unpacked MV3 extension via --load-extension on ungoogled/fingerprint-chromium
+        // (branded Chrome/Edge flags --load-extension as developer-automated on Google Sign-In!)
         const loadedExtensions: string[] = [];
         if (
-          profile.fingerprint.blockTrackers ||
-          profile.fingerprint.sendGlobalPrivacyControl ||
-          profile.fingerprint.stripTrackingParams
+          isNativePrivacyChromium &&
+          (profile.fingerprint.blockTrackers ||
+            profile.fingerprint.sendGlobalPrivacyControl ||
+            profile.fingerprint.stripTrackingParams)
         ) {
           await writeBuiltInTrackerShieldExtension(shieldExtDir, {
             blockTrackers: profile.fingerprint.blockTrackers,
@@ -466,12 +476,15 @@ export class SessionRunner {
           loadedExtensions.push(shieldExtDir);
         }
 
-        debugPort = await allocateFreeLoopbackPort();
+        if (useCdpInjection) {
+          debugPort = await allocateFreeLoopbackPort();
+        }
+
         spawnArgs = this.buildChromiumArgs({
           profile,
           userDataDir,
           ephemeralCacheDir,
-          debugPort,
+          debugPort: useCdpInjection ? debugPort : 0,
           localProxyUrl: handle.proxyBridge?.proxyServerArg,
           timezone: effectiveTimezone,
           languages: effectiveLanguages,
@@ -482,9 +495,13 @@ export class SessionRunner {
         spawnEnv = {
           ...process.env,
           TZ: effectiveTimezone,
-          GOOGLE_API_KEY: 'no',
-          GOOGLE_DEFAULT_CLIENT_ID: 'no',
-          GOOGLE_DEFAULT_CLIENT_SECRET: 'no',
+          ...(isNativePrivacyChromium
+            ? {
+                GOOGLE_API_KEY: 'no',
+                GOOGLE_DEFAULT_CLIENT_ID: 'no',
+                GOOGLE_DEFAULT_CLIENT_SECRET: 'no',
+              }
+            : {}),
         };
       }
 
@@ -523,8 +540,13 @@ export class SessionRunner {
 
       this.onStateChange();
 
-      // Step 5: Attach CDP Stealth for Chromium (aborts immediately if browser exited early!)
-      if (engine === 'chromium' && !this.options.skipCdpAttach && !handle.processExited) {
+      // Step 5: Attach CDP Stealth ONLY when explicitly enabled by user (avoids Google Sign-In block!)
+      if (
+        engine === 'chromium' &&
+        debugPort > 0 &&
+        !this.options.skipCdpAttach &&
+        !handle.processExited
+      ) {
         const cdp = new CdpStealthController({
           fingerprint: profile.fingerprint,
           timezoneId: effectiveTimezone,
@@ -730,18 +752,21 @@ export class SessionRunner {
   }): string[] {
     const fp = opts.profile.fingerprint;
     const primaryLang = opts.languages[0] || 'en-US';
+    const hostIsWindows = process.platform === 'win32';
+    const hostIsMac = process.platform === 'darwin';
+    const matchesHostOs =
+      (hostIsWindows && (fp.osPreset === 'win11' || fp.osPreset === 'win10')) ||
+      (hostIsMac && fp.osPreset === 'macos') ||
+      (!hostIsWindows && !hostIsMac && fp.osPreset === 'linux');
 
     const args: string[] = [
       `--user-data-dir=${opts.userDataDir}`,
       `--disk-cache-dir=${opts.ephemeralCacheDir}`,
-      `--remote-debugging-port=${opts.debugPort}`,
-      '--remote-allow-origins=http://127.0.0.1:' + opts.debugPort,
-      `--user-agent=${fp.userAgent}`,
       `--lang=${primaryLang}`,
       `--accept-lang=${opts.languages.join(',')}`,
       `--window-size=${Math.min(fp.screenWidth, 1440)},${Math.min(fp.screenHeight, 920)}`,
 
-      // Telemetry & Tracking Stripping ONLY (Safe Browsing & Component CRL updates remain intact!)
+      // Telemetry & Tracking Stripping ONLY (Safe Browsing & Google OAuth compatibility intact!)
       '--no-first-run',
       '--no-default-browser-check',
       '--no-pings',
@@ -752,16 +777,29 @@ export class SessionRunner {
       '--metrics-recording-only',
       '--disable-default-apps',
       '--disable-translate',
-      '--password-store=basic',
 
-      // Anti-Fingerprinting & Ad-Tech Privacy Sandbox Disabling
-      '--disable-blink-features=AutomationControlled',
+      // Ad-Tech Privacy Sandbox Disabling (without automation flags!)
       '--disable-features=PrivacySandboxSettings4,BrowsingTopics,BrowsingTopicsParameters,InterestGroupStorage,ConversionMeasurement,Fledge,FederatedCredentialManagement,WebRtcHideLocalIpsWithMdns,OptimizationHints,MediaRouter',
 
       // WebRTC Leak Hardening
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
       '--enforce-webrtc-ip-permission-check',
     ];
+
+    // Only override User-Agent if cross-OS spoofing is requested;
+    // otherwise let Chromium emit its authentic native UA & Sec-CH-UA matching its real TLS JA4!
+    if (!matchesHostOs) {
+      args.push(`--user-agent=${fp.userAgent}`);
+    }
+
+    // Only open remote-debugging-port when user explicitly enables CDP JS injection
+    if (opts.debugPort > 0) {
+      args.push(
+        `--remote-debugging-port=${opts.debugPort}`,
+        `--remote-allow-origins=http://127.0.0.1:${opts.debugPort}`,
+        '--disable-blink-features=AutomationControlled',
+      );
+    }
 
     if (opts.localProxyUrl) {
       args.push(`--proxy-server=${opts.localProxyUrl}`);

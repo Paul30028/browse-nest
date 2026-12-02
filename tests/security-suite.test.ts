@@ -500,7 +500,7 @@ test('6. [Regression P1] Early Browser Exit Race, Safe Browsing Defaults & Secre
     assert.ok(!publicJson.includes('SUPER_SECRET_PROXY_PASSWORD_XYZ'), 'Custom proxy password MUST NOT leak');
     assert.ok(!publicJson.includes('ANOTHER_SECRET_PROXY_PASSWORD'), 'Saved proxy password MUST NOT leak');
 
-    // Reset network to direct for immediate-exit spawn test (exits in 15ms without CDP!)
+    // Reset network to direct for immediate-exit spawn test (exits in 15ms)
     prof.network.mode = 'direct';
     const fastExitBrowser = await createMockBrowserScript(
       tmpRoot,
@@ -510,6 +510,10 @@ test('6. [Regression P1] Early Browser Exit Race, Safe Browsing Defaults & Secre
       import path from 'node:path';
       const arg = process.argv.find((a) => a.startsWith('--user-data-dir='));
       const ud = arg.slice('--user-data-dir='.length);
+      // Verify Google Sign-In compatibility: default launch MUST NOT pass --remote-debugging-port or --load-extension!
+      if (process.argv.some((a) => a.startsWith('--remote-debugging-port') || a.startsWith('--load-extension'))) {
+        process.exit(43);
+      }
       // Verify Safe Browsing is ENABLED by default (P1 security check)
       const prefs = JSON.parse(fs.readFileSync(path.join(ud, 'Default', 'Preferences'), 'utf8'));
       if (!prefs.safebrowsing || prefs.safebrowsing.enabled !== true || prefs.safebrowsing.enhanced !== false) {
@@ -536,6 +540,8 @@ test('6. [Regression P1] Early Browser Exit Race, Safe Browsing Defaults & Secre
     });
     const startedAt = Date.now();
     await runner.launchPersistentProfile(prof.id);
+    // Allow 15ms mock browser to exit and enter closingPromise
+    await new Promise((r) => setTimeout(r, 200));
     await runner.waitForSessionSettled(prof.id);
     const elapsedMs = Date.now() - startedAt;
 
