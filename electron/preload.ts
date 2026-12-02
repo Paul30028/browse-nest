@@ -1,0 +1,136 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import type {
+  ActiveSessionRuntime,
+  DetectedBrowserCandidate,
+  KernelDownloadProgress,
+  KernelMetadata,
+  PrivacyProfile,
+  ProfileGroup,
+  ProxyEndpoint,
+  ProxyProbeResult,
+  SavedProxyNode,
+  SecuritySettings,
+  VaultAuthMode,
+  VaultStatusSnapshot,
+} from '../src/shared/types.ts';
+import type { DecryptedVaultPayload } from './security/vaultManager.ts';
+
+// ============================================================================
+// BrowseNest Hardened Context-Isolated Preload Bridge
+// Exposes ONLY strictly typed IPC methods; Node/Electron internals remain sealed.
+// ============================================================================
+
+export interface BrowseNestBridgeApi {
+  getVaultStatus(): Promise<VaultStatusSnapshot>;
+  initializeVault(payload: {
+    authMode: VaultAuthMode;
+    masterPassword?: string;
+    autoLockMinutes: number;
+    kernelPath?: string;
+  }): Promise<VaultStatusSnapshot>;
+  unlockVault(masterPassword?: string): Promise<VaultStatusSnapshot>;
+  lockVault(): Promise<VaultStatusSnapshot>;
+  changeMasterPassword(currentPassword: string | undefined, newPassword: string): Promise<void>;
+
+  getVaultData(): Promise<{
+    vault: DecryptedVaultPayload;
+    sessions: ActiveSessionRuntime[];
+  }>;
+
+  // Profile Management
+  saveProfile(profileInput: Partial<PrivacyProfile> & { name: string }): Promise<PrivacyProfile>;
+  deleteProfile(profileId: string): Promise<void>;
+  cloneProfile(profileId: string): Promise<PrivacyProfile>;
+  rotateProfileFingerprint(profileId: string, wipeCookiesAndStorage: boolean): Promise<PrivacyProfile>;
+  wipeProfileCookiesAndStorage(profileId: string): Promise<void>;
+  saveGroups(groups: ProfileGroup[]): Promise<ProfileGroup[]>;
+
+  // Session Execution & Burner Mode
+  launchProfile(profileId: string): Promise<ActiveSessionRuntime>;
+  launchBurner(proxy?: ProxyEndpoint): Promise<ActiveSessionRuntime>;
+  stopSession(profileId: string): Promise<void>;
+
+  // Crash Guard Recovery
+  resolveCrashResidual(
+    runId: string,
+    action: 'recover_and_seal' | 'shred_discard',
+  ): Promise<VaultStatusSnapshot>;
+
+  // Proxy Vault & Geo Probe
+  saveProxyNode(node: Omit<SavedProxyNode, 'id'> & { id?: string }): Promise<SavedProxyNode>;
+  deleteProxyNode(proxyId: string): Promise<void>;
+  probeProxy(proxy?: ProxyEndpoint, proxyIdToUpdate?: string): Promise<ProxyProbeResult>;
+
+  // Kernel & Security Settings
+  scanLocalKernels(): Promise<DetectedBrowserCandidate[]>;
+  pickKernelExecutableDialog(): Promise<KernelMetadata | null>;
+  setKernelPath(exePath: string): Promise<KernelMetadata>;
+  downloadFingerprintChromium(): Promise<KernelMetadata>;
+  updateSecuritySettings(partial: Partial<SecuritySettings>): Promise<SecuritySettings>;
+
+  // Encrypted Backup & Panic Shred
+  exportBackupDialog(backupPassword: string, includeSessions: boolean): Promise<{ saved: boolean; bytes?: number }>;
+  importBackupDialog(backupPassword: string): Promise<{ imported: boolean; profiles?: number; proxies?: number }>;
+  panicShredAll(): Promise<VaultStatusSnapshot>;
+
+  // Real-time Events
+  onSessionsChanged(cb: (sessions: ActiveSessionRuntime[]) => void): () => void;
+  onVaultLocked(cb: () => void): () => void;
+  onKernelDownloadProgress(cb: (progress: KernelDownloadProgress) => void): () => void;
+}
+
+const api: BrowseNestBridgeApi = {
+  getVaultStatus: () => ipcRenderer.invoke('vault:status'),
+  initializeVault: (payload) => ipcRenderer.invoke('vault:init', payload),
+  unlockVault: (masterPassword) => ipcRenderer.invoke('vault:unlock', masterPassword),
+  lockVault: () => ipcRenderer.invoke('vault:lock'),
+  changeMasterPassword: (cur, next) => ipcRenderer.invoke('vault:changePassword', cur, next),
+
+  getVaultData: () => ipcRenderer.invoke('vault:getData'),
+
+  saveProfile: (input) => ipcRenderer.invoke('profile:save', input),
+  deleteProfile: (id) => ipcRenderer.invoke('profile:delete', id),
+  cloneProfile: (id) => ipcRenderer.invoke('profile:clone', id),
+  rotateProfileFingerprint: (id, wipe) => ipcRenderer.invoke('profile:rotateFp', id, wipe),
+  wipeProfileCookiesAndStorage: (id) => ipcRenderer.invoke('profile:wipeStorage', id),
+  saveGroups: (groups) => ipcRenderer.invoke('profile:saveGroups', groups),
+
+  launchProfile: (id) => ipcRenderer.invoke('session:launchProfile', id),
+  launchBurner: (proxy) => ipcRenderer.invoke('session:launchBurner', proxy),
+  stopSession: (id) => ipcRenderer.invoke('session:stop', id),
+
+  resolveCrashResidual: (runId, action) =>
+    ipcRenderer.invoke('vault:resolveResidual', runId, action),
+
+  saveProxyNode: (node) => ipcRenderer.invoke('proxy:save', node),
+  deleteProxyNode: (id) => ipcRenderer.invoke('proxy:delete', id),
+  probeProxy: (proxy, idToUpdate) => ipcRenderer.invoke('proxy:probe', proxy, idToUpdate),
+
+  scanLocalKernels: () => ipcRenderer.invoke('kernel:scan'),
+  pickKernelExecutableDialog: () => ipcRenderer.invoke('kernel:pickDialog'),
+  setKernelPath: (exePath) => ipcRenderer.invoke('kernel:setPath', exePath),
+  downloadFingerprintChromium: () => ipcRenderer.invoke('kernel:downloadOfficial'),
+  updateSecuritySettings: (partial) => ipcRenderer.invoke('settings:update', partial),
+
+  exportBackupDialog: (pw, inc) => ipcRenderer.invoke('vault:exportBackup', pw, inc),
+  importBackupDialog: (pw) => ipcRenderer.invoke('vault:importBackup', pw),
+  panicShredAll: () => ipcRenderer.invoke('vault:panicShred'),
+
+  onSessionsChanged: (cb) => {
+    const handler = (_ev: unknown, list: ActiveSessionRuntime[]) => cb(list);
+    ipcRenderer.on('event:sessionsChanged', handler);
+    return () => ipcRenderer.removeListener('event:sessionsChanged', handler);
+  },
+  onVaultLocked: (cb) => {
+    const handler = () => cb();
+    ipcRenderer.on('event:vaultLocked', handler);
+    return () => ipcRenderer.removeListener('event:vaultLocked', handler);
+  },
+  onKernelDownloadProgress: (cb) => {
+    const handler = (_ev: unknown, prog: KernelDownloadProgress) => cb(prog);
+    ipcRenderer.on('event:kernelProgress', handler);
+    return () => ipcRenderer.removeListener('event:kernelProgress', handler);
+  },
+};
+
+contextBridge.exposeInMainWorld('browseNest', api);

@@ -1,0 +1,8 @@
+node_modules/
+dist/
+dist-electron/
+vault-data/
+*.bnvault
+*.bnbak
+*.tmp
+.DS_Store
