@@ -1,15 +1,26 @@
 // ============================================================================
-// BrowseNest Shared Protocol & Domain Types (Strict Main <-> Renderer Contract)
+// BrowseNest Shared Protocol & Domain Types
+// Enforces Strict Secret Isolation:
+//   - File Encryption Keys (`profileFekHex`) NEVER cross IPC to Renderer
+//   - Proxy passwords NEVER return to Renderer (`hasPassword: boolean` only)
 // ============================================================================
 
 export type VaultAuthMode = 'master_password' | 'os_credential';
+
+export type BrowserEngineKind = 'chromium' | 'firefox';
 
 export type ProfileLifecycleState =
   | 'sealed'
   | 'unsealing'
   | 'running'
   | 'sealing'
+  | 'pending_seal'
   | 'error';
+
+export type ResidualStatus =
+  | 'pending_seal'
+  | 'needs_inspection'
+  | 'running_external';
 
 export type OSPlatformPreset = 'win11' | 'win10' | 'macos' | 'linux';
 
@@ -21,6 +32,7 @@ export type ProxyProtocol = 'socks5' | 'http' | 'https';
 
 export type StartPageMode = 'shield_dashboard' | 'blank' | 'custom';
 
+/** Internal Main-process full proxy credentials (never serialized directly to UI lists) */
 export interface ProxyEndpoint {
   protocol: ProxyProtocol;
   host: string;
@@ -29,6 +41,27 @@ export interface ProxyEndpoint {
   password?: string;
 }
 
+/** Sanitized proxy view safe for Renderer display */
+export interface PublicProxyEndpoint {
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  username?: string;
+  hasPassword: boolean;
+}
+
+/** Input payload from Renderer when creating/updating/probing a proxy */
+export interface ProxyEndpointInput {
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  username?: string;
+  /** New password if changed; omit/empty with `keepExistingPassword: true` to retain stored secret */
+  password?: string;
+  keepExistingPassword?: boolean;
+}
+
+/** Internal Main-process stored proxy node */
 export interface SavedProxyNode extends ProxyEndpoint {
   id: string;
   name: string;
@@ -42,8 +75,22 @@ export interface SavedProxyNode extends ProxyEndpoint {
   healthy?: boolean;
 }
 
+/** Sanitized saved proxy node returned to Renderer (password stripped) */
+export interface PublicSavedProxyNode extends PublicProxyEndpoint {
+  id: string;
+  name: string;
+  lastTestedAt?: number;
+  lastExitIp?: string;
+  lastCountry?: string;
+  lastCity?: string;
+  lastTimezone?: string;
+  lastLanguage?: string;
+  lastLatencyMs?: number;
+  healthy?: boolean;
+}
+
 export interface FingerprintConfig {
-  /** 64-bit deterministic hex seed (16 hex chars), e.g. "8f2a99c14b70e31d" */
+  /** 64-bit deterministic hex seed (16 hex chars) */
   seed: string;
   osPreset: OSPlatformPreset;
   chromeMajorVersion: number;
@@ -71,19 +118,43 @@ export interface NetworkShieldConfig {
   mode: ConnectionMode;
   savedProxyId?: string;
   customProxy?: ProxyEndpoint;
-  /** Automatically align browser Timezone, Locale & Accept-Language with exit IP */
   autoGeoSync: boolean;
   manualTimezone: string;
   manualLanguages: string[];
-  /** Fail-Closed Kill Switch: refuse launch & drop sockets if proxy fails */
   failClosedKillSwitch: boolean;
   webrtcPolicy: WebRtcPolicy;
   dohEndpoint: string;
 }
 
+export interface PublicNetworkShieldConfig {
+  mode: ConnectionMode;
+  savedProxyId?: string;
+  customProxy?: PublicProxyEndpoint;
+  autoGeoSync: boolean;
+  manualTimezone: string;
+  manualLanguages: string[];
+  failClosedKillSwitch: boolean;
+  webrtcPolicy: WebRtcPolicy;
+  dohEndpoint: string;
+}
+
+export interface NetworkShieldConfigInput {
+  mode: ConnectionMode;
+  savedProxyId?: string;
+  customProxy?: ProxyEndpointInput;
+  autoGeoSync: boolean;
+  manualTimezone: string;
+  manualLanguages: string[];
+  failClosedKillSwitch: boolean;
+  webrtcPolicy: WebRtcPolicy;
+  dohEndpoint: string;
+}
+
+/** Internal Main-process profile record (contains `profileFekHex` — NEVER sent to Renderer) */
 export interface PrivacyProfile {
   id: string;
   name: string;
+  engine: BrowserEngineKind;
   icon: string;
   accentColor: 'emerald' | 'cyan' | 'indigo' | 'amber' | 'rose';
   groupId: string;
@@ -92,11 +163,43 @@ export interface PrivacyProfile {
   customStartUrl: string;
   fingerprint: FingerprintConfig;
   network: NetworkShieldConfig;
-  /** Hex-encoded 256-bit File Encryption Key unique to this profile's .bnvault */
+  /** Hex-encoded 256-bit File Encryption Key — stays strictly in Main process */
   profileFekHex: string;
   vaultSizeBytes: number;
   createdAt: number;
   lastUsedAt?: number;
+}
+
+/** Renderer-safe profile DTO (`profileFekHex` & proxy `password` completely absent) */
+export interface PublicPrivacyProfile {
+  id: string;
+  name: string;
+  engine: BrowserEngineKind;
+  icon: string;
+  accentColor: 'emerald' | 'cyan' | 'indigo' | 'amber' | 'rose';
+  groupId: string;
+  encryptedNotes: string;
+  startPageMode: StartPageMode;
+  customStartUrl: string;
+  fingerprint: FingerprintConfig;
+  network: PublicNetworkShieldConfig;
+  vaultSizeBytes: number;
+  createdAt: number;
+  lastUsedAt?: number;
+}
+
+export interface SaveProfileInput {
+  id?: string;
+  name: string;
+  engine?: BrowserEngineKind;
+  icon?: string;
+  accentColor?: PrivacyProfile['accentColor'];
+  groupId?: string;
+  encryptedNotes?: string;
+  startPageMode?: StartPageMode;
+  customStartUrl?: string;
+  fingerprint?: FingerprintConfig;
+  network?: NetworkShieldConfigInput;
 }
 
 export interface ProfileGroup {
@@ -105,9 +208,18 @@ export interface ProfileGroup {
   icon: string;
 }
 
+export type KernelDetectedType =
+  | 'fingerprint-chromium'
+  | 'ungoogled-chromium'
+  | 'chromium-compatible'
+  | 'camoufox'
+  | 'firefox-compatible'
+  | 'none';
+
 export interface KernelMetadata {
   configuredPath: string;
-  detectedType: 'fingerprint-chromium' | 'ungoogled-chromium' | 'chromium-compatible' | 'none';
+  engine: BrowserEngineKind;
+  detectedType: KernelDetectedType;
   version: string;
   sha256: string;
   verifiedAt: number;
@@ -118,14 +230,29 @@ export interface SecuritySettings {
   lockOnMinimize: boolean;
   defaultDohEndpoint: string;
   verifyKernelHashBeforeLaunch: boolean;
+  /** Chromium engine binary */
   kernel: KernelMetadata;
+  /** Firefox / Camoufox engine binary */
+  firefoxKernel: KernelMetadata;
+}
+
+export interface PublicVaultView {
+  schemaVersion: 1;
+  profiles: PublicPrivacyProfile[];
+  proxies: PublicSavedProxyNode[];
+  groups: ProfileGroup[];
+  settings: SecuritySettings;
 }
 
 export interface CrashResidualItem {
   runId: string;
   profileId: string;
   profileName: string;
+  engine?: BrowserEngineKind;
   isBurner: boolean;
+  status: ResidualStatus;
+  browserPid?: number;
+  lastError?: string;
   detectedAt: number;
   runtimeDir: string;
 }
@@ -134,6 +261,7 @@ export interface ActiveSessionRuntime {
   runId: string;
   profileId: string;
   profileName: string;
+  engine: BrowserEngineKind;
   isBurner: boolean;
   state: ProfileLifecycleState;
   pid?: number;
@@ -175,12 +303,20 @@ export interface VaultStatusSnapshot {
   profileCount?: number;
   activeBurnerCount: number;
   activePersistentCount: number;
+  pendingSealCount: number;
   cooldownRemainingMs: number;
   hostPlatform: NodeJS.Platform;
   crashResiduals: CrashResidualItem[];
   kernelReady: boolean;
+  firefoxReady: boolean;
   kernelSummary?: {
-    type: KernelMetadata['detectedType'];
+    type: KernelDetectedType;
+    version: string;
+    path: string;
+    sha256Short: string;
+  };
+  firefoxSummary?: {
+    type: KernelDetectedType;
     version: string;
     path: string;
     sha256Short: string;
@@ -190,7 +326,8 @@ export interface VaultStatusSnapshot {
 export interface DetectedBrowserCandidate {
   name: string;
   path: string;
-  type: KernelMetadata['detectedType'];
+  engine: BrowserEngineKind;
+  type: KernelDetectedType;
 }
 
 export interface KernelDownloadProgress {

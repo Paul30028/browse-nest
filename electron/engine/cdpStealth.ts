@@ -259,8 +259,12 @@ export class CdpStealthController {
     this.stealthScript = buildPreDocumentStealthScript(params);
   }
 
-  async attachToBrowserPort(debugPort: number, timeoutMs = 10000): Promise<void> {
-    const wsUrl = await this.discoverBrowserWsEndpoint(debugPort, timeoutMs);
+  async attachToBrowserPort(
+    debugPort: number,
+    timeoutMs = 9000,
+    shouldAbort?: () => boolean,
+  ): Promise<void> {
+    const wsUrl = await this.discoverBrowserWsEndpoint(debugPort, timeoutMs, shouldAbort);
     await new Promise<void>((resolve, reject) => {
       const socket = new WebSocket(wsUrl);
       this.ws = socket;
@@ -466,11 +470,15 @@ export class CdpStealthController {
   private async discoverBrowserWsEndpoint(
     debugPort: number,
     timeoutMs: number,
+    shouldAbort?: () => boolean,
   ): Promise<string> {
     const deadline = Date.now() + timeoutMs;
     const url = `http://127.0.0.1:${debugPort}/json/version`;
 
     while (Date.now() < deadline) {
+      if (shouldAbort?.()) {
+        throw new Error('Browser process exited before CDP attach');
+      }
       try {
         const res = await fetch(url);
         if (res.ok) {
@@ -482,7 +490,7 @@ export class CdpStealthController {
       } catch {
         // Kernel still starting up
       }
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 80));
     }
     throw new Error('等待隐私内核 CDP 安全控制通道就绪超时');
   }

@@ -22,24 +22,26 @@ import {
   SCREEN_PRESETS,
 } from '../shared/fingerprintPresets.ts';
 import type {
+  BrowserEngineKind,
   ConnectionMode,
   FingerprintConfig,
-  NetworkShieldConfig,
+  NetworkShieldConfigInput,
   OSPlatformPreset,
-  PrivacyProfile,
   ProfileGroup,
   ProxyProbeResult,
   ProxyProtocol,
-  SavedProxyNode,
+  PublicPrivacyProfile,
+  PublicSavedProxyNode,
   StartPageMode,
 } from '../shared/types.ts';
 
 interface Props {
-  initialProfile?: PrivacyProfile | null;
+  initialProfile?: PublicPrivacyProfile | null;
   groups: ProfileGroup[];
-  proxies: SavedProxyNode[];
+  proxies: PublicSavedProxyNode[];
   defaultDoh: string;
   hostPlatform: string;
+  firefoxReady: boolean;
   onClose: () => void;
   onSaved: () => void;
 }
@@ -50,6 +52,7 @@ export const ProfileDrawer: React.FC<Props> = ({
   proxies,
   defaultDoh,
   hostPlatform,
+  firefoxReady,
   onClose,
   onSaved,
 }) => {
@@ -59,10 +62,15 @@ export const ProfileDrawer: React.FC<Props> = ({
   const [expertMode, setExpertMode] = useState(false);
 
   const [name, setName] = useState(initialProfile?.name ?? '');
-  const [accentColor, setAccentColor] = useState<PrivacyProfile['accentColor']>(
+  const [engine, setEngine] = useState<BrowserEngineKind>(
+    initialProfile?.engine ?? 'chromium',
+  );
+  const [accentColor, setAccentColor] = useState<PublicPrivacyProfile['accentColor']>(
     initialProfile?.accentColor ?? 'emerald',
   );
-  const [groupId, setGroupId] = useState(initialProfile?.groupId ?? (groups[0]?.id || 'daily'));
+  const [groupId, setGroupId] = useState(
+    initialProfile?.groupId ?? (groups[0]?.id || 'daily'),
+  );
   const [notes, setNotes] = useState(initialProfile?.encryptedNotes ?? '');
   const [startPageMode, setStartPageMode] = useState<StartPageMode>(
     initialProfile?.startPageMode ?? 'shield_dashboard',
@@ -73,15 +81,42 @@ export const ProfileDrawer: React.FC<Props> = ({
 
   const [fp, setFp] = useState<FingerprintConfig>(
     () =>
-      initialProfile?.fingerprint ?? generateRealisticFingerprint(hostPlatform),
+      initialProfile?.fingerprint ??
+      generateRealisticFingerprint(hostPlatform, undefined, 134, 'chromium'),
   );
 
-  const [netCfg, setNetCfg] = useState<NetworkShieldConfig>(() => {
-    if (initialProfile?.network) return structuredClone(initialProfile.network);
+  const hadExistingCustomPassword = Boolean(
+    initialProfile?.network?.customProxy?.hasPassword,
+  );
+  const [customPasswordInput, setCustomPasswordInput] = useState('');
+  const [clearStoredPassword, setClearStoredPassword] = useState(false);
+
+  const [netCfg, setNetCfg] = useState<NetworkShieldConfigInput>(() => {
+    if (initialProfile?.network) {
+      return {
+        mode: initialProfile.network.mode,
+        savedProxyId: initialProfile.network.savedProxyId,
+        customProxy: initialProfile.network.customProxy
+          ? {
+              protocol: initialProfile.network.customProxy.protocol,
+              host: initialProfile.network.customProxy.host,
+              port: initialProfile.network.customProxy.port,
+              username: initialProfile.network.customProxy.username,
+              keepExistingPassword: initialProfile.network.customProxy.hasPassword,
+            }
+          : { protocol: 'socks5', host: '', port: 1080, username: '' },
+        autoGeoSync: initialProfile.network.autoGeoSync,
+        manualTimezone: initialProfile.network.manualTimezone,
+        manualLanguages: [...initialProfile.network.manualLanguages],
+        failClosedKillSwitch: initialProfile.network.failClosedKillSwitch,
+        webrtcPolicy: initialProfile.network.webrtcPolicy,
+        dohEndpoint: initialProfile.network.dohEndpoint,
+      };
+    }
     return {
       mode: 'direct',
       savedProxyId: proxies[0]?.id,
-      customProxy: { protocol: 'socks5', host: '', port: 1080, username: '', password: '' },
+      customProxy: { protocol: 'socks5', host: '', port: 1080, username: '' },
       autoGeoSync: true,
       manualTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai',
       manualLanguages: ['zh-CN', 'zh', 'en-US'],
@@ -97,18 +132,33 @@ export const ProfileDrawer: React.FC<Props> = ({
   const [error, setError] = useState('');
 
   const consistencyIssues = useMemo(
-    () => lintFingerprintConsistency(fp, hostPlatform),
-    [fp, hostPlatform],
+    () => lintFingerprintConsistency(fp, hostPlatform, engine),
+    [fp, hostPlatform, engine],
   );
 
+  const handleEngineSwitch = (nextEngine: BrowserEngineKind) => {
+    setEngine(nextEngine);
+    const { userAgent, platform } = buildUserAgent(
+      fp.osPreset,
+      fp.chromeMajorVersion,
+      nextEngine,
+    );
+    setFp((prev) => ({ ...prev, userAgent, platform }));
+  };
+
   const handleRerollTemplate = () => {
-    setFp(generateRealisticFingerprint(hostPlatform));
+    setFp(generateRealisticFingerprint(hostPlatform, undefined, 134, engine));
   };
 
   const handleChangeOsPreset = (osPreset: OSPlatformPreset) => {
-    const { userAgent, platform } = buildUserAgent(osPreset, fp.chromeMajorVersion);
+    const { userAgent, platform } = buildUserAgent(
+      osPreset,
+      fp.chromeMajorVersion,
+      engine,
+    );
     const matchingGpu =
-      REALISTIC_GPU_PRESETS.find((g) => g.os.includes(osPreset)) ?? REALISTIC_GPU_PRESETS[0];
+      REALISTIC_GPU_PRESETS.find((g) => g.os.includes(osPreset)) ??
+      REALISTIC_GPU_PRESETS[0];
     const matchingScreen =
       SCREEN_PRESETS.find((s) => s.os.includes(osPreset)) ?? SCREEN_PRESETS[0];
     setFp({
@@ -124,22 +174,45 @@ export const ProfileDrawer: React.FC<Props> = ({
     });
   };
 
+  const buildCustomProxyPayload = () => {
+    if (!netCfg.customProxy) return undefined;
+    if (customPasswordInput.length > 0) {
+      return {
+        ...netCfg.customProxy,
+        password: customPasswordInput,
+        keepExistingPassword: false,
+      };
+    }
+    return {
+      ...netCfg.customProxy,
+      password: undefined,
+      keepExistingPassword: hadExistingCustomPassword && !clearStoredPassword,
+    };
+  };
+
   const handleTestNetwork = async () => {
     setError('');
     setProbing(true);
     setProbeResult(null);
     try {
-      let targetProxy = undefined;
+      let res: ProxyProbeResult;
       if (netCfg.mode === 'saved_proxy') {
-        targetProxy = proxies.find((p) => p.id === netCfg.savedProxyId);
-        if (!targetProxy) throw new Error('请先选择一个已保存的代理节点');
+        if (!netCfg.savedProxyId) throw new Error('请先选择一个已保存的代理节点');
+        res = await window.browseNest.probeProxy({
+          savedProxyId: netCfg.savedProxyId,
+        });
       } else if (netCfg.mode === 'custom_proxy') {
-        if (!netCfg.customProxy?.host || !netCfg.customProxy?.port) {
+        const cp = buildCustomProxyPayload();
+        if (!cp?.host || !cp?.port) {
           throw new Error('请填写代理主机地址与端口');
         }
-        targetProxy = netCfg.customProxy;
+        res = await window.browseNest.probeProxy({
+          proxyInput: cp,
+          profileIdForCustomSecret: initialProfile?.id,
+        });
+      } else {
+        res = await window.browseNest.probeProxy();
       }
-      const res = await window.browseNest.probeProxy(targetProxy);
       setProbeResult(res);
       if (res.ok && netCfg.autoGeoSync && res.timezone) {
         setNetCfg((prev) => ({
@@ -175,13 +248,17 @@ export const ProfileDrawer: React.FC<Props> = ({
       await window.browseNest.saveProfile({
         id: initialProfile?.id,
         name: name.trim(),
+        engine,
         accentColor,
         groupId,
         encryptedNotes: notes,
         startPageMode,
         customStartUrl,
         fingerprint: fp,
-        network: netCfg,
+        network: {
+          ...netCfg,
+          customProxy: buildCustomProxyPayload(),
+        },
       });
       onSaved();
     } catch (err) {
@@ -201,7 +278,7 @@ export const ProfileDrawer: React.FC<Props> = ({
               {initialProfile ? '编辑隐私分身配置' : '新建零知识加密隐私分身'}
             </h2>
             <p className="text-xs text-slate-400">
-              每个分身拥有独立的 256-bit 文件密钥 (FEK) 与分域确定性加噪种子
+              256-bit 文件密钥驻留安全主进程 · 支持 Chromium 与 Firefox 双引擎隔离
             </p>
           </div>
           <button
@@ -219,7 +296,7 @@ export const ProfileDrawer: React.FC<Props> = ({
             <div className="flex items-center justify-between text-xs text-emerald-300">
               <span className="flex items-center gap-1.5 font-medium">
                 <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                指纹一致性审计通过：OS / GPU / UA / 硬件特征 100% 逻辑自洽
+                自洽性审计通过：{engine.toUpperCase()} / OS / GPU / UA 逻辑 100% 一致
               </span>
               <span className="font-mono text-emerald-400/90">
                 {formatFingerprintBadge(fp.seed)}
@@ -249,7 +326,7 @@ export const ProfileDrawer: React.FC<Props> = ({
         {/* Tabs */}
         <div className="px-6 pt-3 flex gap-2 border-b border-white/10 bg-slate-900/40">
           {[
-            { id: 'identity', label: '1. 基础身份', icon: UserCheck },
+            { id: 'identity', label: '1. 基础身份与引擎', icon: UserCheck },
             { id: 'fingerprint', label: '2. 指纹与反追踪护盾', icon: Fingerprint },
             { id: 'network', label: '3. 网络出口与防泄露', icon: Globe },
           ].map((tab) => {
@@ -292,9 +369,54 @@ export const ProfileDrawer: React.FC<Props> = ({
                   autoFocus
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="例如：网购比价防杀熟 / 医疗健康检索 / 独立研究舱"
+                  placeholder="例如：网购比价防杀熟 / 医疗健康检索 / Firefox 独立研究舱"
                   className="w-full rounded-xl bg-slate-950 border border-white/15 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-400"
                 />
+              </div>
+
+              {/* Dual Browser Engine Selector */}
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  隔离浏览器引擎（Chromium / Firefox 双栈原生支持）
+                </label>
+                <div className="grid grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => handleEngineSwitch('chromium')}
+                    className={`text-left p-3 rounded-xl border transition cursor-pointer ${
+                      engine === 'chromium'
+                        ? 'border-emerald-500/60 bg-emerald-500/10'
+                        : 'border-white/10 bg-slate-950/60 hover:border-white/20'
+                    }`}
+                  >
+                    <div className="text-xs font-bold text-white">
+                      Chromium 反指纹引擎
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      支持 fingerprint-chromium C++ 补丁 + CDP 分域加噪 + MV3 护盾
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleEngineSwitch('firefox')}
+                    className={`text-left p-3 rounded-xl border transition cursor-pointer ${
+                      engine === 'firefox'
+                        ? 'border-orange-500/60 bg-orange-500/10'
+                        : 'border-white/10 bg-slate-950/60 hover:border-white/20'
+                    }`}
+                  >
+                    <div className="text-xs font-bold text-white flex items-center justify-between">
+                      <span>Firefox / Camoufox 引擎</span>
+                      {!firefoxReady && (
+                        <span className="text-[10px] text-amber-300">需先绑定内核</span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      Gecko dFPI 全量分区 Cookie + FPP 指纹保护 + Camoufox 原生参数
+                    </div>
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-4">
@@ -346,7 +468,7 @@ export const ProfileDrawer: React.FC<Props> = ({
 
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                  启动默认页面（隐私保护策略）
+                  启动默认页面
                 </label>
                 <select
                   value={startPageMode}
@@ -372,7 +494,7 @@ export const ProfileDrawer: React.FC<Props> = ({
 
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                  加密隐私备注（仅保存在 ChaCha20-Poly1305 密文保险库内）
+                  加密隐私备注（仅保存在 HKDF-AES-256-GCM 密文保险库内）
                 </label>
                 <textarea
                   rows={3}
@@ -454,7 +576,10 @@ export const ProfileDrawer: React.FC<Props> = ({
                     className="w-full rounded-lg bg-slate-950 border border-white/15 px-3 py-2 text-xs text-white"
                   >
                     {HARDWARE_COMBOS.map((hc) => (
-                      <option key={`${hc.cores}-${hc.memoryGb}`} value={`${hc.cores}-${hc.memoryGb}`}>
+                      <option
+                        key={`${hc.cores}-${hc.memoryGb}`}
+                        value={`${hc.cores}-${hc.memoryGb}`}
+                      >
                         {hc.label}
                       </option>
                     ))}
@@ -529,16 +654,16 @@ export const ProfileDrawer: React.FC<Props> = ({
 
               <div className="rounded-xl border border-white/10 bg-slate-950/60 p-4 space-y-2.5">
                 <div className="text-xs font-semibold text-white mb-1">
-                  纵深反追踪与加噪护盾开关（默认全开）
+                  纵深反追踪与加噪护盾开关（默认保留恶意钓鱼网站防护）
                 </div>
                 {(
                   [
-                    ['canvasNoise', 'Canvas 2D 分域确定性微噪点 (防跨站画布追踪)'],
+                    ['canvasNoise', 'Canvas 2D 分域确定性微噪点 / FPP 画布保护'],
                     ['webglNoise', 'WebGL 像素与着色器微扰动'],
                     ['audioNoise', 'AudioContext 声学采样确定性加噪'],
-                    ['clientRectsNoise', 'DOMRect 几何边界亚像素加噪 (防字体度量指纹)'],
-                    ['blockBatteryAndDeviceApis', '封锁高熵硬件接口 (Battery / WebUSB / Bluetooth / HID)'],
-                    ['blockTrackers', '挂载内置 MV3 反追踪器拦截引擎 (阻断主流广告追踪像素)'],
+                    ['clientRectsNoise', 'DOMRect 几何边界亚像素加噪'],
+                    ['blockBatteryAndDeviceApis', '封锁高熵硬件接口 (Battery / WebUSB / Bluetooth)'],
+                    ['blockTrackers', '启用反追踪器拦截 (MV3 规则集 / Firefox ETP)'],
                     ['stripTrackingParams', '自动净化网址追踪后缀 (剥离 utm_* / fbclid / gclid)'],
                     ['sendGlobalPrivacyControl', '声明 Sec-GPC: 1 法定禁止出售/共享个人隐私信号'],
                   ] as const
@@ -587,7 +712,7 @@ export const ProfileDrawer: React.FC<Props> = ({
 
               {netCfg.mode === 'direct' && (
                 <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
-                  当前为直连模式：硬件指纹、Cookie 与跨站追踪已完全隔离，但目标网站仍可看到您本机的公网 IP。如需隐藏真实网络位置，请绑定 SOCKS5/HTTP 代理或开启全局 VPN。
+                  当前为直连模式：硬件指纹、Cookie 与跨站追踪已完全隔离，但目标网站仍可见本机公网 IP。如需隐藏网络出口，请绑定 SOCKS5/HTTP 代理。
                 </div>
               )}
 
@@ -647,7 +772,10 @@ export const ProfileDrawer: React.FC<Props> = ({
                         onChange={(e) =>
                           setNetCfg({
                             ...netCfg,
-                            customProxy: { ...netCfg.customProxy!, host: e.target.value.trim() },
+                            customProxy: {
+                              ...netCfg.customProxy!,
+                              host: e.target.value.trim(),
+                            },
                           })
                         }
                         placeholder="127.0.0.1"
@@ -676,7 +804,7 @@ export const ProfileDrawer: React.FC<Props> = ({
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
                       <label className="block text-[11px] text-slate-400 mb-1">
-                        认证账号 (选填，本地桥接免弹窗)
+                        认证账号 (选填)
                       </label>
                       <input
                         type="text"
@@ -691,15 +819,20 @@ export const ProfileDrawer: React.FC<Props> = ({
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">认证密码 (选填)</label>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        认证密码 {hadExistingCustomPassword && !clearStoredPassword ? '(主进程已加密保管)' : '(选填)'}
+                      </label>
                       <input
                         type="password"
-                        value={netCfg.customProxy.password || ''}
-                        onChange={(e) =>
-                          setNetCfg({
-                            ...netCfg,
-                            customProxy: { ...netCfg.customProxy!, password: e.target.value },
-                          })
+                        value={customPasswordInput}
+                        onChange={(e) => {
+                          setCustomPasswordInput(e.target.value);
+                          if (e.target.value) setClearStoredPassword(false);
+                        }}
+                        placeholder={
+                          hadExistingCustomPassword && !clearStoredPassword
+                            ? '留空则保持原加密密码不变'
+                            : '输入代理密码...'
                         }
                         className="w-full rounded-lg bg-slate-900 border border-white/15 px-2.5 py-2 text-xs text-white"
                       />
@@ -735,7 +868,7 @@ export const ProfileDrawer: React.FC<Props> = ({
                         </div>
                         <div className="text-[11px] text-emerald-300/90">
                           地区: {probeResult.country} {probeResult.city} · 自动匹配时区:{' '}
-                          {probeResult.timezone} · 语言: {(probeResult.languages || []).join(', ')}
+                          {probeResult.timezone}
                         </div>
                       </div>
                     ) : (

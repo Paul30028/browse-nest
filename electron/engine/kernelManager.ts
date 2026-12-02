@@ -4,16 +4,19 @@ import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
 import type {
+  BrowserEngineKind,
   DetectedBrowserCandidate,
+  KernelDetectedType,
   KernelDownloadProgress,
   KernelMetadata,
 } from '../../src/shared/types.ts';
 
 // ============================================================================
-// BrowseNest Kernel Manager & Supply-Chain Integrity Verifier
+// BrowseNest Dual-Engine Kernel Manager (Chromium + Firefox / Camoufox)
 // - Computes & verifies SHA-256 digest of browser executable before EVERY run
-// - Discovers local fingerprint-chromium / ungoogled-chromium / Chromium binaries
-// - Supports one-click fetch of official open-source fingerprint-chromium release
+// - Discovers local Chromium (`fingerprint-chromium`, `ungoogled-chromium`,
+//   Brave, Chrome, Edge) AND Firefox (`Camoufox`, `LibreWolf`, `Mullvad`,
+//   `Mozilla Firefox`) binaries
 // ============================================================================
 
 export async function computeFileSha256(filePath: string): Promise<string> {
@@ -26,27 +29,70 @@ export async function computeFileSha256(filePath: string): Promise<string> {
   });
 }
 
-export function classifyBrowserExecutable(exePath: string): KernelMetadata['detectedType'] {
+export function classifyBrowserExecutable(exePath: string): {
+  engine: BrowserEngineKind;
+  detectedType: KernelDetectedType;
+} {
   const lower = exePath.toLowerCase();
-  if (lower.includes('fingerprint') || lower.includes('ungoogled')) {
-    return lower.includes('fingerprint') ? 'fingerprint-chromium' : 'ungoogled-chromium';
-  }
+  const base = path.basename(lower);
   const dir = path.dirname(exePath);
-  // fingerprint-chromium distributions typically ship alongside chrome_100_percent.pak without Google Updater
+
+  if (
+    base.includes('camoufox') ||
+    lower.includes('camoufox')
+  ) {
+    return { engine: 'firefox', detectedType: 'camoufox' };
+  }
+
+  if (
+    base.includes('firefox') ||
+    base.includes('librewolf') ||
+    base.includes('mullvad') ||
+    fs.existsSync(path.join(dir, 'omni.ja')) ||
+    fs.existsSync(path.join(dir, 'xul.dll')) ||
+    fs.existsSync(path.join(dir, 'libxul.so'))
+  ) {
+    return { engine: 'firefox', detectedType: 'firefox-compatible' };
+  }
+
+  if (lower.includes('fingerprint') || lower.includes('ungoogled')) {
+    return {
+      engine: 'chromium',
+      detectedType: lower.includes('fingerprint')
+        ? 'fingerprint-chromium'
+        : 'ungoogled-chromium',
+    };
+  }
+
   if (
     fs.existsSync(path.join(dir, 'chrome_100_percent.pak')) &&
     !lower.includes('google\\chrome') &&
     !lower.includes('microsoft\\edge')
   ) {
-    return 'fingerprint-chromium';
+    return { engine: 'chromium', detectedType: 'fingerprint-chromium' };
   }
-  return 'chromium-compatible';
+
+  return { engine: 'chromium', detectedType: 'chromium-compatible' };
 }
 
-export function detectKernelVersion(exePath: string): string {
+export function detectKernelVersion(exePath: string, engine: BrowserEngineKind): string {
   const dir = path.dirname(exePath);
+
+  if (engine === 'firefox') {
+    const appIni = path.join(dir, 'application.ini');
+    try {
+      if (fs.existsSync(appIni)) {
+        const ini = fs.readFileSync(appIni, 'utf8');
+        const m = ini.match(/^Version=(.+)$/m);
+        if (m) return `Firefox ${m[1].trim()}`;
+      }
+    } catch {
+      // Ignore
+    }
+    return 'Firefox Gecko Core';
+  }
+
   try {
-    // Check sibling versioned folder (e.g. 134.0.6998.89/chrome.dll)
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const e of entries) {
       if (e.isDirectory() && /^\d+\.\d+\.\d+\.\d+$/.test(e.name)) {
@@ -65,7 +111,10 @@ export function detectKernelVersion(exePath: string): string {
   return 'Chromium Core';
 }
 
-export async function inspectAndRegisterKernel(exePath: string): Promise<KernelMetadata> {
+export async function inspectAndRegisterKernel(
+  exePath: string,
+  explicitEngine?: BrowserEngineKind,
+): Promise<KernelMetadata> {
   if (!exePath || !fs.existsSync(exePath)) {
     throw new Error(`找不到指定的浏览器内核可执行文件: ${exePath}`);
   }
@@ -75,11 +124,17 @@ export async function inspectAndRegisterKernel(exePath: string): Promise<KernelM
   }
 
   const sha256 = await computeFileSha256(exePath);
-  const detectedType = classifyBrowserExecutable(exePath);
-  const version = detectKernelVersion(exePath);
+  const classified = classifyBrowserExecutable(exePath);
+  const engine = explicitEngine ?? classified.engine;
+  const detectedType =
+    explicitEngine === 'firefox' && classified.engine !== 'firefox'
+      ? 'firefox-compatible'
+      : classified.detectedType;
+  const version = detectKernelVersion(exePath, engine);
 
   return {
     configuredPath: exePath,
+    engine,
     detectedType,
     version,
     sha256,
@@ -89,7 +144,9 @@ export async function inspectAndRegisterKernel(exePath: string): Promise<KernelM
 
 export async function verifyKernelIntegrity(meta: KernelMetadata): Promise<void> {
   if (!meta.configuredPath || !fs.existsSync(meta.configuredPath)) {
-    throw new Error('隐私浏览器内核未配置或已被移除，请在「安全与内核设置」中重新指定');
+    throw new Error(
+      `隐私浏览器内核 (${meta.engine === 'firefox' ? 'Firefox' : 'Chromium'}) 未配置或已被移除，请在「安全与内核设置」中绑定`,
+    );
   }
   if (!meta.sha256) {
     throw new Error('内核缺少 SHA-256 安全指纹记录');
@@ -97,7 +154,7 @@ export async function verifyKernelIntegrity(meta: KernelMetadata): Promise<void>
   const currentHash = await computeFileSha256(meta.configuredPath);
   if (currentHash.toLowerCase() !== meta.sha256.toLowerCase()) {
     throw new Error(
-      `安全警报：内核文件 SHA-256 哈希与登记值不匹配（可能被外部程序修改或升级）！已阻断启动，请在设置中重新核验内核。`,
+      `安全警报：内核文件 SHA-256 哈希与登记值不匹配（可能已自动升级或被外部程序修改）！已阻断启动，请在设置中重新核验内核。`,
     );
   }
 }
@@ -105,14 +162,23 @@ export async function verifyKernelIntegrity(meta: KernelMetadata): Promise<void>
 export function scanLocalBrowserCandidates(kernelsDir: string): DetectedBrowserCandidate[] {
   const candidates: DetectedBrowserCandidate[] = [];
 
-  // 1. Check BrowseNest managed kernels directory first
   if (fs.existsSync(kernelsDir)) {
-    const foundExe = findExecutableRecursively(kernelsDir, 'chrome.exe', 3);
-    if (foundExe) {
+    const foundChrome = findExecutableRecursively(kernelsDir, 'chrome.exe', 3);
+    if (foundChrome) {
       candidates.push({
-        name: 'BrowseNest 托管开源隐私内核 (fingerprint-chromium)',
-        path: foundExe,
+        name: 'BrowseNest 托管开源内核 (fingerprint-chromium)',
+        path: foundChrome,
+        engine: 'chromium',
         type: 'fingerprint-chromium',
+      });
+    }
+    const foundCamoufox = findExecutableRecursively(kernelsDir, 'camoufox.exe', 3);
+    if (foundCamoufox) {
+      candidates.push({
+        name: 'BrowseNest 托管开源内核 (Camoufox Firefox)',
+        path: foundCamoufox,
+        engine: 'firefox',
+        type: 'camoufox',
       });
     }
   }
@@ -122,42 +188,99 @@ export function scanLocalBrowserCandidates(kernelsDir: string): DetectedBrowserC
     const programFiles = process.env.PROGRAMFILES || 'C:\\Program Files';
     const programFilesX86 = process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
 
-    const winPaths: Array<{ name: string; p: string; type: KernelMetadata['detectedType'] }> = [
+    const winPaths: Array<{
+      name: string;
+      p: string;
+      engine: BrowserEngineKind;
+      type: KernelDetectedType;
+    }> = [
+      // Chromium family
       {
         name: 'Ungoogled / Fingerprint Chromium (Local)',
         p: path.join(localAppData, 'Chromium', 'Application', 'chrome.exe'),
+        engine: 'chromium',
         type: 'ungoogled-chromium',
       },
       {
-        name: 'Brave Browser (隐私增强 Chromium 内核)',
+        name: 'Brave Browser (Chromium 隐私内核)',
         p: path.join(programFiles, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+        engine: 'chromium',
         type: 'chromium-compatible',
       },
       {
-        name: 'Google Chrome (配合 BrowseNest CDP 护盾隔离运行)',
+        name: 'Google Chrome (Chromium 内核)',
         p: path.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        engine: 'chromium',
         type: 'chromium-compatible',
       },
       {
         name: 'Google Chrome (User Local)',
         p: path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        engine: 'chromium',
         type: 'chromium-compatible',
       },
       {
-        name: 'Microsoft Edge (配合 BrowseNest CDP 护盾隔离运行)',
+        name: 'Microsoft Edge (Chromium 内核)',
         p: path.join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+        engine: 'chromium',
         type: 'chromium-compatible',
       },
       {
         name: 'Microsoft Edge (Program Files)',
         p: path.join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+        engine: 'chromium',
         type: 'chromium-compatible',
+      },
+      // Firefox / Gecko family
+      {
+        name: 'Camoufox Anti-Detect Browser (Firefox 内核)',
+        p: path.join(localAppData, 'camoufox', 'camoufox.exe'),
+        engine: 'firefox',
+        type: 'camoufox',
+      },
+      {
+        name: 'LibreWolf 隐私硬化浏览器 (Firefox 内核)',
+        p: path.join(programFiles, 'LibreWolf', 'librewolf.exe'),
+        engine: 'firefox',
+        type: 'firefox-compatible',
+      },
+      {
+        name: 'Mullvad Browser (Tor 团队合作 Firefox 内核)',
+        p: path.join(localAppData, 'MullvadCriminal', 'MullvadBrowser', 'Browser', 'mullvadbrowser.exe'),
+        engine: 'firefox',
+        type: 'firefox-compatible',
+      },
+      {
+        name: 'Mozilla Firefox (Gecko 独立隐私配置隔离)',
+        p: path.join(programFiles, 'Mozilla Firefox', 'firefox.exe'),
+        engine: 'firefox',
+        type: 'firefox-compatible',
+      },
+      {
+        name: 'Mozilla Firefox (x86)',
+        p: path.join(programFilesX86, 'Mozilla Firefox', 'firefox.exe'),
+        engine: 'firefox',
+        type: 'firefox-compatible',
+      },
+      {
+        name: 'Mozilla Firefox (User Local)',
+        p: path.join(localAppData, 'Mozilla Firefox', 'firefox.exe'),
+        engine: 'firefox',
+        type: 'firefox-compatible',
       },
     ];
 
     for (const item of winPaths) {
-      if (fs.existsSync(item.p) && !candidates.some((c) => c.path.toLowerCase() === item.p.toLowerCase())) {
-        candidates.push({ name: item.name, path: item.p, type: item.type });
+      if (
+        fs.existsSync(item.p) &&
+        !candidates.some((c) => c.path.toLowerCase() === item.p.toLowerCase())
+      ) {
+        candidates.push({
+          name: item.name,
+          path: item.p,
+          engine: item.engine,
+          type: item.type,
+        });
       }
     }
   }
@@ -185,7 +308,11 @@ function findExecutableRecursively(
   }
   for (const e of entries) {
     if (e.isDirectory()) {
-      const sub = findExecutableRecursively(path.join(dir, e.name), targetName, maxDepth - 1);
+      const sub = findExecutableRecursively(
+        path.join(dir, e.name),
+        targetName,
+        maxDepth - 1,
+      );
       if (sub) return sub;
     }
   }
@@ -198,10 +325,6 @@ interface GithubReleaseAsset {
   size: number;
 }
 
-/**
- * Downloads the latest Windows x64 `fingerprint-chromium` ZIP archive from GitHub Releases,
- * extracts it into `kernelsDir`, and computes its SHA-256 integrity hash.
- */
 export async function downloadOfficialFingerprintChromium(
   kernelsDir: string,
   onProgress: (p: KernelDownloadProgress) => void,
@@ -284,7 +407,7 @@ export async function downloadOfficialFingerprintChromium(
     message: '正在计算并锁定 chrome.exe 的 SHA-256 二进制指纹...',
   });
 
-  const meta = await inspectAndRegisterKernel(chromeExe);
+  const meta = await inspectAndRegisterKernel(chromeExe, 'chromium');
   meta.detectedType = 'fingerprint-chromium';
   if (release.tag_name) {
     meta.version = release.tag_name;
@@ -308,7 +431,7 @@ function httpsGetText(url: string, redirectsLeft = 4): Promise<string> {
         url,
         {
           headers: {
-            'User-Agent': 'BrowseNest-Kernel-Updater/0.1',
+            'User-Agent': 'BrowseNest-Kernel-Updater/0.2',
             Accept: 'application/vnd.github+json',
           },
         },
@@ -346,7 +469,7 @@ function downloadFileWithRedirects(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     https
-      .get(url, { headers: { 'User-Agent': 'BrowseNest-Kernel-Updater/0.1' } }, (res) => {
+      .get(url, { headers: { 'User-Agent': 'BrowseNest-Kernel-Updater/0.2' } }, (res) => {
         if (
           res.statusCode &&
           res.statusCode >= 300 &&
@@ -356,7 +479,12 @@ function downloadFileWithRedirects(
         ) {
           res.resume();
           resolve(
-            downloadFileWithRedirects(res.headers.location, destPath, onChunk, redirectsLeft - 1),
+            downloadFileWithRedirects(
+              res.headers.location,
+              destPath,
+              onChunk,
+              redirectsLeft - 1,
+            ),
           );
           return;
         }

@@ -49,7 +49,8 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
   const [autoLockMinutes, setAutoLockMinutes] = useState(15);
 
   const [candidates, setCandidates] = useState<DetectedBrowserCandidate[]>([]);
-  const [selectedKernelPath, setSelectedKernelPath] = useState('');
+  const [selectedChromiumPath, setSelectedChromiumPath] = useState('');
+  const [selectedFirefoxPath, setSelectedFirefoxPath] = useState('');
   const [dlProgress, setDlProgress] = useState<KernelDownloadProgress | null>(null);
   const [downloading, setDownloading] = useState(false);
 
@@ -61,7 +62,10 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
   useEffect(() => {
     void window.browseNest.scanLocalKernels().then((list) => {
       setCandidates(list);
-      if (list[0]) setSelectedKernelPath(list[0].path);
+      const firstCr = list.find((c) => c.engine === 'chromium');
+      const firstFf = list.find((c) => c.engine === 'firefox');
+      if (firstCr) setSelectedChromiumPath(firstCr.path);
+      if (firstFf) setSelectedFirefoxPath(firstFf.path);
     });
     const unsub = window.browseNest.onKernelDownloadProgress((p) => setDlProgress(p));
     return unsub;
@@ -87,7 +91,7 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
     setDownloading(true);
     try {
       const meta = await window.browseNest.downloadFingerprintChromium();
-      setSelectedKernelPath(meta.configuredPath);
+      setSelectedChromiumPath(meta.configuredPath);
       const updated = await window.browseNest.scanLocalKernels();
       setCandidates(updated);
     } catch (e) {
@@ -102,12 +106,17 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
     try {
       const meta = await window.browseNest.pickKernelExecutableDialog();
       if (meta) {
-        setSelectedKernelPath(meta.configuredPath);
+        if (meta.engine === 'firefox') {
+          setSelectedFirefoxPath(meta.configuredPath);
+        } else {
+          setSelectedChromiumPath(meta.configuredPath);
+        }
         if (!candidates.some((c) => c.path === meta.configuredPath)) {
           setCandidates((prev) => [
             {
-              name: `手动指定内核 (${meta.version})`,
+              name: `手动绑定内核 (${meta.version})`,
               path: meta.configuredPath,
+              engine: meta.engine,
               type: meta.detectedType,
             },
             ...prev,
@@ -127,7 +136,8 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
         authMode,
         masterPassword: authMode === 'master_password' ? password : undefined,
         autoLockMinutes,
-        kernelPath: selectedKernelPath || undefined,
+        kernelPath: selectedChromiumPath || undefined,
+        firefoxKernelPath: selectedFirefoxPath || undefined,
       });
       onInitialized(status);
     } catch (e) {
@@ -150,7 +160,7 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
                 BrowseNest 零信任隐私保险库初始化
               </h1>
               <p className="text-xs text-slate-400">
-                无账号 · 零云端上传 · Argon2id + ChaCha20-Poly1305 全盘封存
+                支持 Chromium & Firefox 双引擎 · Argon2id + HKDF-AES-256-GCM 流式封存
               </p>
             </div>
           </div>
@@ -184,7 +194,7 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
               <button
                 type="button"
                 onClick={() => setAuthMode('master_password')}
-                className={`text-left p-4 rounded-xl border transition ${
+                className={`text-left p-4 rounded-xl border transition cursor-pointer ${
                   authMode === 'master_password'
                     ? 'border-emerald-500/60 bg-emerald-500/10'
                     : 'border-white/10 bg-slate-950/50 hover:border-white/20'
@@ -195,14 +205,14 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
                   零知识主密码模式（强烈推荐）
                 </div>
                 <p className="text-xs text-slate-400">
-                  使用 Argon2id (64MB 内存硬化) 派生密钥，即使硬盘被拆走也无法解密任何分身。
+                  使用 Argon2id 派生密钥，即使硬盘被拆走也无法解密任何分身。
                 </p>
               </button>
 
               <button
                 type="button"
                 onClick={() => setAuthMode('os_credential')}
-                className={`text-left p-4 rounded-xl border transition ${
+                className={`text-left p-4 rounded-xl border transition cursor-pointer ${
                   authMode === 'os_credential'
                     ? 'border-emerald-500/60 bg-emerald-500/10'
                     : 'border-white/10 bg-slate-950/50 hover:border-white/20'
@@ -213,7 +223,7 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
                   本机凭据快速模式
                 </div>
                 <p className="text-xs text-slate-400">
-                  由系统 DPAPI 硬件安全模块托管随机密钥，启动免输密码，后续可随时升级主密码。
+                  由系统 DPAPI 托管随机密钥，启动免输密码，后续可随时升级主密码。
                 </p>
               </button>
             </div>
@@ -256,7 +266,7 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
                 </div>
 
                 <p className="text-xs text-amber-300/90 bg-amber-500/10 border border-amber-500/25 rounded-lg p-3">
-                  ⚠️ 零知识声明：BrowseNest 没有任何服务器，绝不备份您的密码。若遗忘主密码，加密的 `.bnvault` 分身数据在数学上无法被任何人恢复。
+                  ⚠️ 零知识声明：BrowseNest 无任何云端服务器，绝不备份密码。遗忘主密码将导致加密分身无法恢复。
                 </p>
               </div>
             )}
@@ -267,7 +277,7 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
                 onClick={handleNextStep1}
                 className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-sm transition cursor-pointer"
               >
-                下一步：配置隐私内核 →
+                下一步：绑定双引擎隐私内核 →
               </button>
             </div>
           </div>
@@ -279,7 +289,7 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
               <div className="flex items-center justify-between mb-3">
                 <div className="flex items-center gap-2 text-sm font-semibold text-white">
                   <Cpu className="w-4 h-4 text-emerald-400" />
-                  选择或下载隔离浏览器内核
+                  自动识别或下载 Chromium / Firefox 隐私内核
                 </div>
                 <div className="flex gap-2">
                   <button
@@ -297,7 +307,7 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 border border-white/10 text-slate-200 text-xs hover:bg-slate-700 cursor-pointer"
                   >
                     <FolderOpen className="w-3.5 h-3.5" />
-                    手动指定内核文件
+                    手动指定 Chromium / Firefox
                   </button>
                 </div>
               </div>
@@ -317,36 +327,58 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
                 </div>
               )}
 
-              <div className="space-y-2 max-h-52 overflow-y-auto">
+              <div className="space-y-2 max-h-56 overflow-y-auto">
                 {candidates.length === 0 ? (
                   <p className="text-xs text-slate-400 py-4 text-center">
-                    暂未自动扫描到内核，请点击上方按钮一键下载开源内核或手动选择本地 `chrome.exe`（也可先跳过，稍后在设置中配置）。
+                    暂未自动扫描到内核，可点击上方按钮下载或手动绑定 `chrome.exe` / `firefox.exe`。
                   </p>
                 ) : (
-                  candidates.map((c) => (
-                    <label
-                      key={c.path}
-                      className={`flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition ${
-                        selectedKernelPath === c.path
-                          ? 'border-emerald-500/60 bg-emerald-500/10'
-                          : 'border-white/5 bg-slate-900/60 hover:border-white/15'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="kernelCandidate"
-                        checked={selectedKernelPath === c.path}
-                        onChange={() => setSelectedKernelPath(c.path)}
-                        className="mt-1 accent-emerald-500"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold text-white">{c.name}</div>
-                        <div className="text-[11px] text-slate-400 truncate font-mono mt-0.5">
-                          {c.path}
+                  candidates.map((c) => {
+                    const checked =
+                      c.engine === 'firefox'
+                        ? selectedFirefoxPath === c.path
+                        : selectedChromiumPath === c.path;
+                    return (
+                      <label
+                        key={c.path}
+                        className={`flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition ${
+                          checked
+                            ? 'border-emerald-500/60 bg-emerald-500/10'
+                            : 'border-white/5 bg-slate-900/60 hover:border-white/15'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => {
+                            if (c.engine === 'firefox') {
+                              setSelectedFirefoxPath(checked ? '' : c.path);
+                            } else {
+                              setSelectedChromiumPath(checked ? '' : c.path);
+                            }
+                          }}
+                          className="mt-1 accent-emerald-500"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-semibold text-white">{c.name}</span>
+                            <span
+                              className={`text-[10px] px-1.5 py-0.5 rounded font-mono uppercase ${
+                                c.engine === 'firefox'
+                                  ? 'bg-orange-500/20 text-orange-300 border border-orange-500/30'
+                                  : 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
+                              }`}
+                            >
+                              {c.engine}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-400 truncate font-mono mt-0.5">
+                            {c.path}
+                          </div>
                         </div>
-                      </div>
-                    </label>
-                  ))
+                      </label>
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -393,24 +425,20 @@ export const OnboardingWizard: React.FC<Props> = ({ onInitialized }) => {
               <div className="space-y-2 text-xs text-slate-300 pt-2 border-t border-white/10">
                 <div className="flex items-center gap-2 text-emerald-300 font-medium">
                   <Sparkles className="w-4 h-4" />
-                  已默认为您激活的 7 重最高等级隐私护盾：
+                  已默认激活的安全与隐私护盾：
                 </div>
                 <ul className="space-y-1.5 text-slate-400 pl-1">
                   <li className="flex items-center gap-2">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    分域确定性加噪（Domain-Keyed Farbling）：Canvas / WebGL / Audio / DOMRect 跨站零关联
+                    主进程文件密钥隔离：每个环境 256-bit FEK 永不离开安全主进程，且保留恶意钓鱼网站本地防护
                   </li>
                   <li className="flex items-center gap-2">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    内置离线 MV3 反追踪器拦截 + 自动剥离 `utm_* / fbclid / gclid` + 注入 `Sec-GPC: 1`
+                    Chromium + Firefox 双引擎支持，搭载分域确定性加噪、`Sec-GPC: 1` 与 URL 追踪后缀净化
                   </li>
                   <li className="flex items-center gap-2">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    WebRTC 非代理 UDP 硬件级封堵 + Quad9 瑞士无日志加密 DoH + Fail-Closed 代理断流熔断
-                  </li>
-                  <li className="flex items-center gap-2">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    分身窗口关闭瞬间剥离百 MB 垃圾缓存，流式加密封存 `.bnvault` 并三轮覆写粉碎临时目录
+                    锁库关窗或磁盘满时自动进入「待封存」零丢失保护态，流式归档支持超大 IndexedDB 数据
                   </li>
                 </ul>
               </div>

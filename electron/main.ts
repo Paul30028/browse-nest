@@ -2,13 +2,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, session } from 'electron';
-import { generateRealisticFingerprint } from '../src/shared/fingerprintPresets.ts';
+import {
+  buildUserAgent,
+  generateRealisticFingerprint,
+} from '../src/shared/fingerprintPresets.ts';
 import type {
+  BrowserEngineKind,
   KernelMetadata,
   PrivacyProfile,
   ProfileGroup,
   ProxyEndpoint,
   SavedProxyNode,
+  SaveProfileInput,
   SecuritySettings,
   VaultAuthMode,
   VaultStatusSnapshot,
@@ -20,15 +25,26 @@ import {
 } from './engine/kernelManager.ts';
 import { SessionRunner } from './engine/sessionRunner.ts';
 import { probeNetworkEnvironment } from './network/proxyBridge.ts';
+import type {
+  LaunchBurnerRequest,
+  ProbeProxyRequest,
+  SaveProxyNodeInput,
+} from './preload.ts';
 import { SecretKeyBuffer } from './security/cryptoVault.ts';
+import {
+  mergeNetworkConfigInput,
+  mergeProxyEndpointSecret,
+  toPublicPrivacyProfile,
+  toPublicSavedProxyNode,
+  toPublicVaultView,
+} from './security/publicDto.ts';
 import { secureShredFile } from './security/shredder.ts';
 import { VaultManager } from './security/vaultManager.ts';
 
 // ============================================================================
 // BrowseNest Hardened Main Process
-// - Air-Gapped Renderer Network Enforcement (blocks all non-local webRequests)
-// - Context Isolation + OS Sandbox + Zero Telemetry
-// - Idle Auto-Lock Watchdog + Emergency Lock-Screen Burner Support
+// - Strict Secret Boundary: `profileFekHex` & proxy `password` never leave Main
+// - Dual Engine (Chromium + Firefox/Camoufox) & Pending-Seal Safe Recovery
 // ============================================================================
 
 let mainWindow: BrowserWindow | null = null;
@@ -36,25 +52,45 @@ let vault: VaultManager;
 let runner: SessionRunner;
 let lastActivityAt = Date.now();
 let autoLockTimer: NodeJS.Timeout | null = null;
-
-// Public non-sensitive kernel cache file so Lock-Screen Burner Mode works without unlocking Vault!
 let burnerKernelHintPath = '';
 
-function readPublicKernelHint(): KernelMetadata | null {
+interface PublicKernelHints {
+  chromium?: KernelMetadata;
+  firefox?: KernelMetadata;
+}
+
+function readPublicKernelHints(): PublicKernelHints {
   try {
     if (burnerKernelHintPath && fs.existsSync(burnerKernelHintPath)) {
-      return JSON.parse(fs.readFileSync(burnerKernelHintPath, 'utf8')) as KernelMetadata;
+      const raw = JSON.parse(fs.readFileSync(burnerKernelHintPath, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        if ('configuredPath' in raw) {
+          const single = raw as KernelMetadata;
+          return single.engine === 'firefox'
+            ? { firefox: single }
+            : { chromium: single };
+        }
+        return raw as PublicKernelHints;
+      }
     }
   } catch {
     // Ignore
   }
-  return null;
+  return {};
 }
 
 function savePublicKernelHint(meta: KernelMetadata): void {
   if (!burnerKernelHintPath || !meta.configuredPath) return;
   try {
-    fs.writeFileSync(burnerKernelHintPath, JSON.stringify(meta, null, 2), { mode: 0o600 });
+    const existing = readPublicKernelHints();
+    if (meta.engine === 'firefox') {
+      existing.firefox = meta;
+    } else {
+      existing.chromium = meta;
+    }
+    fs.writeFileSync(burnerKernelHintPath, JSON.stringify(existing, null, 2), {
+      mode: 0o600,
+    });
   } catch {
     // Ignore
   }
@@ -68,21 +104,42 @@ function buildStatusSnapshot(): VaultStatusSnapshot {
   const sessions = runner.listActiveSessions();
   const activeBurnerCount = sessions.filter((s) => s.isBurner).length;
   const activePersistentCount = sessions.filter((s) => !s.isBurner).length;
+  const residuals = vault.getCrashResiduals();
+  const pendingSealCount = residuals.filter((r) => r.status === 'pending_seal').length;
 
-  let kernelMeta: KernelMetadata | null = null;
+  let chromiumMeta: KernelMetadata | undefined;
+  let firefoxMeta: KernelMetadata | undefined;
+
   if (vault.isUnlocked()) {
-    kernelMeta = vault.getState().settings.kernel;
+    chromiumMeta = vault.getState().settings.kernel;
+    firefoxMeta = vault.getState().settings.firefoxKernel;
   } else {
-    kernelMeta = readPublicKernelHint();
+    const hints = readPublicKernelHints();
+    chromiumMeta = hints.chromium;
+    firefoxMeta = hints.firefox;
   }
 
-  // Auto-discover a local candidate if none configured yet so Burner works immediately
-  if (!kernelMeta || !kernelMeta.configuredPath) {
-    const candidates = scanLocalBrowserCandidates(vault.kernelsDir);
-    if (candidates.length > 0) {
-      kernelMeta = {
-        configuredPath: candidates[0].path,
-        detectedType: candidates[0].type,
+  const candidates = scanLocalBrowserCandidates(vault.kernelsDir);
+  if (!chromiumMeta?.configuredPath) {
+    const c = candidates.find((x) => x.engine === 'chromium');
+    if (c) {
+      chromiumMeta = {
+        configuredPath: c.path,
+        engine: 'chromium',
+        detectedType: c.type,
+        version: 'Auto-Detected',
+        sha256: '',
+        verifiedAt: 0,
+      };
+    }
+  }
+  if (!firefoxMeta?.configuredPath) {
+    const f = candidates.find((x) => x.engine === 'firefox');
+    if (f) {
+      firefoxMeta = {
+        configuredPath: f.path,
+        engine: 'firefox',
+        detectedType: f.type,
         version: 'Auto-Detected',
         sha256: '',
         verifiedAt: 0,
@@ -91,7 +148,10 @@ function buildStatusSnapshot(): VaultStatusSnapshot {
   }
 
   const kernelReady = Boolean(
-    kernelMeta?.configuredPath && fs.existsSync(kernelMeta.configuredPath),
+    chromiumMeta?.configuredPath && fs.existsSync(chromiumMeta.configuredPath),
+  );
+  const firefoxReady = Boolean(
+    firefoxMeta?.configuredPath && fs.existsSync(firefoxMeta.configuredPath),
   );
 
   return {
@@ -102,17 +162,28 @@ function buildStatusSnapshot(): VaultStatusSnapshot {
     profileCount: vault.isUnlocked() ? vault.getState().profiles.length : undefined,
     activeBurnerCount,
     activePersistentCount,
+    pendingSealCount,
     cooldownRemainingMs: vault.getCooldownRemainingMs(),
     hostPlatform: process.platform,
-    crashResiduals: vault.getCrashResiduals(),
+    crashResiduals: residuals,
     kernelReady,
+    firefoxReady,
     kernelSummary:
-      kernelReady && kernelMeta
+      kernelReady && chromiumMeta
         ? {
-            type: kernelMeta.detectedType,
-            version: kernelMeta.version || 'Chromium',
-            path: kernelMeta.configuredPath,
-            sha256Short: kernelMeta.sha256 ? kernelMeta.sha256.slice(0, 12) : '即时校验',
+            type: chromiumMeta.detectedType,
+            version: chromiumMeta.version || 'Chromium',
+            path: chromiumMeta.configuredPath,
+            sha256Short: chromiumMeta.sha256 ? chromiumMeta.sha256.slice(0, 12) : '即时校验',
+          }
+        : undefined,
+    firefoxSummary:
+      firefoxReady && firefoxMeta
+        ? {
+            type: firefoxMeta.detectedType,
+            version: firefoxMeta.version || 'Firefox',
+            path: firefoxMeta.configuredPath,
+            sha256Short: firefoxMeta.sha256 ? firefoxMeta.sha256.slice(0, 12) : '即时校验',
           }
         : undefined,
   };
@@ -140,13 +211,11 @@ async function setupCoreServices(): Promise<void> {
 
   await vault.runStartupCrashGuard(runner.getActiveRunIds());
 
-  // Idle Auto-Lock Watchdog (checks every 15s)
   autoLockTimer = setInterval(() => {
     if (!vault.isUnlocked()) return;
     const mins = vault.getAutoLockMinutes();
     if (mins <= 0) return;
     const idleMs = Date.now() - lastActivityAt;
-    // Only auto-lock when idle exceeds threshold AND no persistent session is mid-sealing
     const sealingAny = runner
       .listActiveSessions()
       .some((s) => !s.isBurner && (s.state === 'sealing' || s.state === 'unsealing'));
@@ -172,15 +241,31 @@ function registerIpcHandlers(): void {
         masterPassword?: string;
         autoLockMinutes: number;
         kernelPath?: string;
+        firefoxKernelPath?: string;
       },
     ) => {
       touchUserActivity();
-      let kernelMeta: KernelMetadata | undefined;
-      const chosenPath =
-        payload.kernelPath || scanLocalBrowserCandidates(vault.kernelsDir)[0]?.path;
-      if (chosenPath && fs.existsSync(chosenPath)) {
-        kernelMeta = await inspectAndRegisterKernel(chosenPath);
-        savePublicKernelHint(kernelMeta);
+      const candidates = scanLocalBrowserCandidates(vault.kernelsDir);
+      let chromiumMeta: KernelMetadata | undefined;
+      let firefoxMeta: KernelMetadata | undefined;
+
+      const chosenChromium =
+        payload.kernelPath || candidates.find((c) => c.engine === 'chromium')?.path;
+      if (chosenChromium && fs.existsSync(chosenChromium)) {
+        const inspected = await inspectAndRegisterKernel(chosenChromium);
+        if (inspected.engine === 'firefox') {
+          firefoxMeta = inspected;
+        } else {
+          chromiumMeta = inspected;
+        }
+        savePublicKernelHint(inspected);
+      }
+
+      const chosenFirefox =
+        payload.firefoxKernelPath || candidates.find((c) => c.engine === 'firefox')?.path;
+      if (chosenFirefox && fs.existsSync(chosenFirefox) && !firefoxMeta) {
+        firefoxMeta = await inspectAndRegisterKernel(chosenFirefox, 'firefox');
+        savePublicKernelHint(firefoxMeta);
       }
 
       await vault.initializeVault({
@@ -188,7 +273,8 @@ function registerIpcHandlers(): void {
         masterPassword: payload.masterPassword,
         initialSettings: {
           autoLockMinutes: payload.autoLockMinutes,
-          ...(kernelMeta ? { kernel: kernelMeta } : {}),
+          ...(chromiumMeta ? { kernel: chromiumMeta } : {}),
+          ...(firefoxMeta ? { firefoxKernel: firefoxMeta } : {}),
         },
       });
       return buildStatusSnapshot();
@@ -198,17 +284,34 @@ function registerIpcHandlers(): void {
   ipcMain.handle('vault:unlock', async (_ev, masterPassword?: string) => {
     touchUserActivity();
     await vault.unlockVault(masterPassword);
-    const k = vault.getState().settings.kernel;
-    if (!k.configuredPath) {
-      const candidates = scanLocalBrowserCandidates(vault.kernelsDir);
-      if (candidates[0]) {
-        const meta = await inspectAndRegisterKernel(candidates[0].path);
-        vault.getState().settings.kernel = meta;
-        savePublicKernelHint(meta);
-        await vault.persistVaultState();
+    const settings = vault.getState().settings;
+    const candidates = scanLocalBrowserCandidates(vault.kernelsDir);
+    let dirty = false;
+
+    if (!settings.kernel.configuredPath) {
+      const c = candidates.find((x) => x.engine === 'chromium');
+      if (c) {
+        settings.kernel = await inspectAndRegisterKernel(c.path, 'chromium');
+        savePublicKernelHint(settings.kernel);
+        dirty = true;
       }
     } else {
-      savePublicKernelHint(k);
+      savePublicKernelHint(settings.kernel);
+    }
+
+    if (!settings.firefoxKernel.configuredPath) {
+      const f = candidates.find((x) => x.engine === 'firefox');
+      if (f) {
+        settings.firefoxKernel = await inspectAndRegisterKernel(f.path, 'firefox');
+        savePublicKernelHint(settings.firefoxKernel);
+        dirty = true;
+      }
+    } else {
+      savePublicKernelHint(settings.firefoxKernel);
+    }
+
+    if (dirty) {
+      await vault.persistVaultState();
     }
     return buildStatusSnapshot();
   });
@@ -226,77 +329,121 @@ function registerIpcHandlers(): void {
     },
   );
 
+  // STRICT SECRET ISOLATION: Never expose raw `vault.getState()` (`profileFekHex` / `password`)!
   ipcMain.handle('vault:getData', () => {
     touchUserActivity();
     return {
-      vault: vault.getState(),
+      vault: toPublicVaultView(vault.getState()),
       sessions: runner.listActiveSessions(),
     };
   });
 
-  ipcMain.handle(
-    'profile:save',
-    async (_ev, input: Partial<PrivacyProfile> & { name: string }) => {
-      touchUserActivity();
-      const state = vault.getState();
-      const existing = input.id ? state.profiles.find((p) => p.id === input.id) : undefined;
+  ipcMain.handle('profile:save', async (_ev, input: SaveProfileInput) => {
+    touchUserActivity();
+    const state = vault.getState();
+    const existing = input.id ? state.profiles.find((p) => p.id === input.id) : undefined;
 
-      if (existing) {
-        if (runner.isProfileRunning(existing.id)) {
-          throw new Error('分身正在运行中，请先安全关闭并封存后再修改配置');
-        }
-        Object.assign(existing, {
-          name: input.name.trim(),
-          icon: input.icon ?? existing.icon,
-          accentColor: input.accentColor ?? existing.accentColor,
-          groupId: input.groupId ?? existing.groupId,
-          encryptedNotes: input.encryptedNotes ?? existing.encryptedNotes,
-          startPageMode: input.startPageMode ?? existing.startPageMode,
-          customStartUrl: input.customStartUrl ?? existing.customStartUrl,
-          fingerprint: input.fingerprint ?? existing.fingerprint,
-          network: input.network ?? existing.network,
-        });
-        await vault.persistVaultState();
-        return existing;
+    if (existing) {
+      if (runner.isProfileRunning(existing.id)) {
+        throw new Error('分身正在运行中，请先安全关闭并封存后再修改配置');
+      }
+      const nextEngine: BrowserEngineKind = input.engine ?? existing.engine ?? 'chromium';
+      const nextFp = input.fingerprint ?? existing.fingerprint;
+      // Ensure UA matches chosen engine if user switched engine
+      if (
+        (nextEngine === 'firefox' && !/Firefox\/\d+/i.test(nextFp.userAgent)) ||
+        (nextEngine === 'chromium' && /Firefox\/\d+/i.test(nextFp.userAgent))
+      ) {
+        const aligned = buildUserAgent(
+          nextFp.osPreset,
+          nextFp.chromeMajorVersion,
+          nextEngine,
+        );
+        nextFp.userAgent = aligned.userAgent;
+        nextFp.platform = aligned.platform;
       }
 
-      const fek = SecretKeyBuffer.generate256();
-      const newProfile: PrivacyProfile = {
-        id: `prof_${crypto.randomBytes(8).toString('hex')}`,
-        name: input.name.trim() || '未命名隐私舱',
-        icon: input.icon || 'shield',
-        accentColor: input.accentColor || 'emerald',
-        groupId: input.groupId || 'daily',
-        encryptedNotes: input.encryptedNotes || '',
-        startPageMode: input.startPageMode || 'shield_dashboard',
-        customStartUrl: input.customStartUrl || '',
-        fingerprint:
-          input.fingerprint || generateRealisticFingerprint(process.platform),
-        network: input.network || {
-          mode: 'direct',
-          autoGeoSync: true,
-          manualTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-          manualLanguages: ['zh-CN', 'zh', 'en-US'],
-          failClosedKillSwitch: true,
-          webrtcPolicy: 'disable_non_proxied_udp',
-          dohEndpoint: state.settings.defaultDohEndpoint,
-        },
-        profileFekHex: fek.toHex(),
-        vaultSizeBytes: 0,
-        createdAt: Date.now(),
-      };
-      fek.zeroize();
-
-      state.profiles.unshift(newProfile);
+      Object.assign(existing, {
+        name: input.name.trim(),
+        engine: nextEngine,
+        icon: input.icon ?? existing.icon,
+        accentColor: input.accentColor ?? existing.accentColor,
+        groupId: input.groupId ?? existing.groupId,
+        encryptedNotes: input.encryptedNotes ?? existing.encryptedNotes,
+        startPageMode: input.startPageMode ?? existing.startPageMode,
+        customStartUrl: input.customStartUrl ?? existing.customStartUrl,
+        fingerprint: nextFp,
+        network: input.network
+          ? mergeNetworkConfigInput(input.network, existing.network)
+          : existing.network,
+      });
       await vault.persistVaultState();
-      return newProfile;
-    },
-  );
+      return toPublicPrivacyProfile(existing);
+    }
+
+    const engine: BrowserEngineKind = input.engine || 'chromium';
+    const fek = SecretKeyBuffer.generate256();
+    const defaultFp = generateRealisticFingerprint(
+      process.platform,
+      undefined,
+      134,
+      engine,
+    );
+    const chosenFp = input.fingerprint || defaultFp;
+    if (
+      (engine === 'firefox' && !/Firefox\/\d+/i.test(chosenFp.userAgent)) ||
+      (engine === 'chromium' && /Firefox\/\d+/i.test(chosenFp.userAgent))
+    ) {
+      const aligned = buildUserAgent(
+        chosenFp.osPreset,
+        chosenFp.chromeMajorVersion,
+        engine,
+      );
+      chosenFp.userAgent = aligned.userAgent;
+      chosenFp.platform = aligned.platform;
+    }
+
+    const newProfile: PrivacyProfile = {
+      id: `prof_${crypto.randomBytes(8).toString('hex')}`,
+      name: input.name.trim() || '未命名隐私舱',
+      engine,
+      icon: input.icon || 'shield',
+      accentColor: input.accentColor || 'emerald',
+      groupId: input.groupId || 'daily',
+      encryptedNotes: input.encryptedNotes || '',
+      startPageMode: input.startPageMode || 'shield_dashboard',
+      customStartUrl: input.customStartUrl || '',
+      fingerprint: chosenFp,
+      network: input.network
+        ? mergeNetworkConfigInput(input.network)
+        : {
+            mode: 'direct',
+            autoGeoSync: true,
+            manualTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+            manualLanguages: ['zh-CN', 'zh', 'en-US'],
+            failClosedKillSwitch: true,
+            webrtcPolicy: 'disable_non_proxied_udp',
+            dohEndpoint: state.settings.defaultDohEndpoint,
+          },
+      profileFekHex: fek.toHex(),
+      vaultSizeBytes: 0,
+      createdAt: Date.now(),
+    };
+    fek.zeroize();
+
+    state.profiles.unshift(newProfile);
+    await vault.persistVaultState();
+    return toPublicPrivacyProfile(newProfile);
+  });
 
   ipcMain.handle('profile:delete', async (_ev, profileId: string) => {
     touchUserActivity();
     if (runner.isProfileRunning(profileId)) {
       await runner.terminateSession(profileId);
+    }
+    const pending = vault.hasPendingResidualForProfile(profileId);
+    if (pending) {
+      await vault.resolveCrashResidual(pending.runId, 'shred_discard');
     }
     const state = vault.getState();
     state.profiles = state.profiles.filter((p) => p.id !== profileId);
@@ -311,14 +458,19 @@ function registerIpcHandlers(): void {
     if (!src) throw new Error('未找到源分身');
 
     const freshFek = SecretKeyBuffer.generate256();
-    const freshFp = generateRealisticFingerprint(process.platform);
+    const freshFp = generateRealisticFingerprint(
+      process.platform,
+      undefined,
+      src.fingerprint.chromeMajorVersion,
+      src.engine || 'chromium',
+    );
     const cloned: PrivacyProfile = {
       ...structuredClone(src),
       id: `prof_${crypto.randomBytes(8).toString('hex')}`,
       name: `${src.name} (隔离副本)`,
       fingerprint: {
         ...structuredClone(src.fingerprint),
-        seed: freshFp.seed, // Always isolate seed so cloned profiles never share fingerprint!
+        seed: freshFp.seed,
       },
       profileFekHex: freshFek.toHex(),
       vaultSizeBytes: 0,
@@ -329,7 +481,7 @@ function registerIpcHandlers(): void {
 
     state.profiles.unshift(cloned);
     await vault.persistVaultState();
-    return cloned;
+    return toPublicPrivacyProfile(cloned);
   });
 
   ipcMain.handle(
@@ -339,21 +491,28 @@ function registerIpcHandlers(): void {
       if (runner.isProfileRunning(profileId)) {
         throw new Error('请先关闭正在运行的分身窗口后再执行一键换脸');
       }
+      if (vault.hasPendingResidualForProfile(profileId)) {
+        throw new Error('该分身存在「待封存」数据，请先完成封存或清理后再执行换脸');
+      }
       const state = vault.getState();
       const prof = state.profiles.find((p) => p.id === profileId);
       if (!prof) throw new Error('未找到该分身');
 
-      prof.fingerprint = generateRealisticFingerprint(process.platform);
+      prof.fingerprint = generateRealisticFingerprint(
+        process.platform,
+        undefined,
+        prof.fingerprint.chromeMajorVersion,
+        prof.engine || 'chromium',
+      );
       if (wipeCookiesAndStorage) {
         await secureShredFile(vault.getProfileVaultPath(profileId));
-        // Rotate Profile FEK as well for forward secrecy!
         const newFek = SecretKeyBuffer.generate256();
         prof.profileFekHex = newFek.toHex();
         prof.vaultSizeBytes = 0;
         newFek.zeroize();
       }
       await vault.persistVaultState();
-      return prof;
+      return toPublicPrivacyProfile(prof);
     },
   );
 
@@ -361,6 +520,10 @@ function registerIpcHandlers(): void {
     touchUserActivity();
     if (runner.isProfileRunning(profileId)) {
       throw new Error('请先关闭运行中的分身窗口后再粉碎本地会话存储');
+    }
+    const pending = vault.hasPendingResidualForProfile(profileId);
+    if (pending) {
+      await vault.resolveCrashResidual(pending.runId, 'shred_discard');
     }
     const state = vault.getState();
     const prof = state.profiles.find((p) => p.id === profileId);
@@ -386,35 +549,71 @@ function registerIpcHandlers(): void {
     return runner.launchPersistentProfile(profileId);
   });
 
-  ipcMain.handle('session:launchBurner', async (_ev, proxy?: ProxyEndpoint) => {
+  ipcMain.handle('session:launchBurner', async (_ev, req?: LaunchBurnerRequest) => {
     touchUserActivity();
-    let kernel: KernelMetadata | null = null;
+    const requestedEngine = req?.engine;
+    let kernel: KernelMetadata | undefined;
     let verifyHash = true;
     let doh = 'https://dns.quad9.net/dns-query';
+    let resolvedProxy: ProxyEndpoint | undefined;
 
     if (vault.isUnlocked()) {
-      kernel = vault.getState().settings.kernel;
-      verifyHash = vault.getState().settings.verifyKernelHashBeforeLaunch;
-      doh = vault.getState().settings.defaultDohEndpoint;
+      const st = vault.getState();
+      verifyHash = st.settings.verifyKernelHashBeforeLaunch;
+      doh = st.settings.defaultDohEndpoint;
+
+      if (requestedEngine === 'firefox') {
+        kernel = st.settings.firefoxKernel;
+      } else if (requestedEngine === 'chromium') {
+        kernel = st.settings.kernel;
+      } else {
+        kernel = st.settings.kernel.configuredPath
+          ? st.settings.kernel
+          : st.settings.firefoxKernel;
+      }
+
+      if (req?.savedProxyId) {
+        resolvedProxy = st.proxies.find((p) => p.id === req.savedProxyId);
+        if (!resolvedProxy) throw new Error('指定的代理节点不存在');
+      } else if (req?.customProxy) {
+        resolvedProxy = mergeProxyEndpointSecret(req.customProxy);
+      }
     } else {
-      kernel = readPublicKernelHint();
-      if (!kernel || !kernel.configuredPath) {
+      const hints = readPublicKernelHints();
+      kernel =
+        requestedEngine === 'firefox'
+          ? hints.firefox
+          : requestedEngine === 'chromium'
+            ? hints.chromium
+            : hints.chromium?.configuredPath
+              ? hints.chromium
+              : hints.firefox;
+
+      if (!kernel?.configuredPath) {
         const candidates = scanLocalBrowserCandidates(vault.kernelsDir);
-        if (candidates[0]) {
-          kernel = await inspectAndRegisterKernel(candidates[0].path);
+        const match = requestedEngine
+          ? candidates.find((c) => c.engine === requestedEngine)
+          : candidates[0];
+        if (match) {
+          kernel = await inspectAndRegisterKernel(match.path, match.engine);
           savePublicKernelHint(kernel);
         }
+      }
+      if (req?.customProxy) {
+        resolvedProxy = mergeProxyEndpointSecret(req.customProxy);
       }
     }
 
     if (!kernel || !kernel.configuredPath) {
-      throw new Error('未检测到可用的隐私浏览器内核，请先解锁并在设置中指定或下载内核');
+      throw new Error(
+        `未检测到可用的${requestedEngine === 'firefox' ? ' Firefox ' : ' '}隐私浏览器内核，请先在设置中指定或下载内核`,
+      );
     }
 
     return runner.launchBurnerSession({
       kernel,
       verifyHash: Boolean(verifyHash && kernel.sha256),
-      proxy,
+      proxy: resolvedProxy,
       dohEndpoint: doh,
     });
   });
@@ -433,28 +632,40 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(
-    'proxy:save',
-    async (_ev, node: Omit<SavedProxyNode, 'id'> & { id?: string }) => {
-      touchUserActivity();
-      const state = vault.getState();
-      if (node.id) {
-        const idx = state.proxies.findIndex((p) => p.id === node.id);
-        if (idx !== -1) {
-          state.proxies[idx] = { ...state.proxies[idx], ...node, id: node.id };
-          await vault.persistVaultState();
-          return state.proxies[idx];
-        }
+  ipcMain.handle('vault:rescanResiduals', async () => {
+    touchUserActivity();
+    await vault.runStartupCrashGuard(runner.getActiveRunIds());
+    return buildStatusSnapshot();
+  });
+
+  ipcMain.handle('proxy:save', async (_ev, node: SaveProxyNodeInput) => {
+    touchUserActivity();
+    const state = vault.getState();
+    if (node.id) {
+      const idx = state.proxies.findIndex((p) => p.id === node.id);
+      if (idx !== -1) {
+        const merged = mergeProxyEndpointSecret(node, state.proxies[idx]);
+        state.proxies[idx] = {
+          ...state.proxies[idx],
+          name: node.name.trim(),
+          ...merged,
+          id: node.id,
+        };
+        await vault.persistVaultState();
+        return toPublicSavedProxyNode(state.proxies[idx]);
       }
-      const created: SavedProxyNode = {
-        ...node,
-        id: `px_${crypto.randomBytes(6).toString('hex')}`,
-      };
-      state.proxies.unshift(created);
-      await vault.persistVaultState();
-      return created;
-    },
-  );
+    }
+
+    const merged = mergeProxyEndpointSecret(node);
+    const created: SavedProxyNode = {
+      id: `px_${crypto.randomBytes(6).toString('hex')}`,
+      name: node.name.trim(),
+      ...merged,
+    };
+    state.proxies.unshift(created);
+    await vault.persistVaultState();
+    return toPublicSavedProxyNode(created);
+  });
 
   ipcMain.handle('proxy:delete', async (_ev, proxyId: string) => {
     touchUserActivity();
@@ -463,42 +674,58 @@ function registerIpcHandlers(): void {
     await vault.persistVaultState();
   });
 
-  ipcMain.handle(
-    'proxy:probe',
-    async (_ev, proxy?: ProxyEndpoint, proxyIdToUpdate?: string) => {
-      touchUserActivity();
-      const res = await probeNetworkEnvironment(proxy, 11000);
-      if (proxyIdToUpdate && vault.isUnlocked()) {
-        const state = vault.getState();
-        const target = state.proxies.find((p) => p.id === proxyIdToUpdate);
-        if (target) {
-          target.lastTestedAt = Date.now();
-          target.healthy = res.ok;
-          target.lastLatencyMs = res.latencyMs;
-          if (res.ok) {
-            target.lastExitIp = res.exitIp;
-            target.lastCountry = res.country;
-            target.lastCity = res.city;
-            target.lastTimezone = res.timezone;
-            target.lastLanguage = res.languages?.[0];
-          }
-          await vault.persistVaultState();
-        }
+  ipcMain.handle('proxy:probe', async (_ev, req?: ProbeProxyRequest) => {
+    touchUserActivity();
+    let targetProxy: ProxyEndpoint | undefined;
+    const state = vault.isUnlocked() ? vault.getState() : null;
+
+    if (req?.savedProxyId && state) {
+      targetProxy = state.proxies.find((p) => p.id === req.savedProxyId);
+      if (!targetProxy) {
+        throw new Error('未找到指定的代理节点');
       }
-      return res;
-    },
-  );
+    } else if (req?.proxyInput) {
+      const existingCustom =
+        req.profileIdForCustomSecret && state
+          ? state.profiles.find((p) => p.id === req.profileIdForCustomSecret)?.network
+              .customProxy
+          : undefined;
+      targetProxy = mergeProxyEndpointSecret(req.proxyInput, existingCustom);
+    }
+
+    const res = await probeNetworkEnvironment(targetProxy, 11000);
+    if (req?.savedProxyId && req.updateSavedProxyStatus && state) {
+      const saved = state.proxies.find((p) => p.id === req.savedProxyId);
+      if (saved) {
+        saved.lastTestedAt = Date.now();
+        saved.healthy = res.ok;
+        saved.lastLatencyMs = res.latencyMs;
+        if (res.ok) {
+          saved.lastExitIp = res.exitIp;
+          saved.lastCountry = res.country;
+          saved.lastCity = res.city;
+          saved.lastTimezone = res.timezone;
+          saved.lastLanguage = res.languages?.[0];
+        }
+        await vault.persistVaultState();
+      }
+    }
+    return res;
+  });
 
   ipcMain.handle('kernel:scan', () => {
     touchUserActivity();
     return scanLocalBrowserCandidates(vault.kernelsDir);
   });
 
-  ipcMain.handle('kernel:pickDialog', async () => {
+  ipcMain.handle('kernel:pickDialog', async (_ev, engine?: BrowserEngineKind) => {
     touchUserActivity();
     if (!mainWindow) return null;
     const picked = await dialog.showOpenDialog(mainWindow, {
-      title: '选择 fingerprint-chromium 或 Chromium 兼容内核可执行文件',
+      title:
+        engine === 'firefox'
+          ? '选择 Firefox / Camoufox / LibreWolf 可执行文件'
+          : '选择 fingerprint-chromium 或 Chromium 兼容可执行文件',
       properties: ['openFile'],
       filters:
         process.platform === 'win32'
@@ -507,25 +734,36 @@ function registerIpcHandlers(): void {
     });
     if (picked.canceled || picked.filePaths.length === 0) return null;
 
-    const meta = await inspectAndRegisterKernel(picked.filePaths[0]);
+    const meta = await inspectAndRegisterKernel(picked.filePaths[0], engine);
     savePublicKernelHint(meta);
     if (vault.isUnlocked()) {
-      vault.getState().settings.kernel = meta;
+      if (meta.engine === 'firefox') {
+        vault.getState().settings.firefoxKernel = meta;
+      } else {
+        vault.getState().settings.kernel = meta;
+      }
       await vault.persistVaultState();
     }
     return meta;
   });
 
-  ipcMain.handle('kernel:setPath', async (_ev, exePath: string) => {
-    touchUserActivity();
-    const meta = await inspectAndRegisterKernel(exePath);
-    savePublicKernelHint(meta);
-    if (vault.isUnlocked()) {
-      vault.getState().settings.kernel = meta;
-      await vault.persistVaultState();
-    }
-    return meta;
-  });
+  ipcMain.handle(
+    'kernel:setPath',
+    async (_ev, exePath: string, engine?: BrowserEngineKind) => {
+      touchUserActivity();
+      const meta = await inspectAndRegisterKernel(exePath, engine);
+      savePublicKernelHint(meta);
+      if (vault.isUnlocked()) {
+        if (meta.engine === 'firefox') {
+          vault.getState().settings.firefoxKernel = meta;
+        } else {
+          vault.getState().settings.kernel = meta;
+        }
+        await vault.persistVaultState();
+      }
+      return meta;
+    },
+  );
 
   ipcMain.handle('kernel:downloadOfficial', async () => {
     touchUserActivity();
@@ -596,10 +834,10 @@ function registerIpcHandlers(): void {
 }
 
 function createHardenedWindow(): void {
-  // Enforce Zero-Telemetry Air-Gapped Network Policy on the Manager UI WebView itself!
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
     const url = details.url;
-    const isLocalDev = url.startsWith('http://localhost:5173') || url.startsWith('ws://localhost:5173');
+    const isLocalDev =
+      url.startsWith('http://localhost:5173') || url.startsWith('ws://localhost:5173');
     const isSafeLocal =
       url.startsWith('file://') ||
       url.startsWith('devtools://') ||
@@ -609,7 +847,6 @@ function createHardenedWindow(): void {
   });
 
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => {
-    // Manager UI never needs camera, mic, geolocation, notifications!
     callback(false);
   });
 
@@ -646,7 +883,6 @@ function createHardenedWindow(): void {
   }
 }
 
-// Disable Electron's own crash reporter & metrics
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 
 app.whenReady().then(async () => {

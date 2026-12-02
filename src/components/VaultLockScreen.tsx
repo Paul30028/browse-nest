@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Flame, KeyRound, Lock, Shield, Unlock } from 'lucide-react';
+import { Archive, Flame, KeyRound, Lock, Shield, Unlock } from 'lucide-react';
 import type { VaultStatusSnapshot } from '../shared/types.ts';
 
 interface Props {
@@ -77,9 +77,18 @@ export const VaultLockScreen: React.FC<Props> = ({
           </div>
           <h1 className="text-xl font-bold text-white">BrowseNest 保险库已锁定</h1>
           <p className="text-xs text-slate-400 mt-1">
-            内存中所有密钥已清零 · 静态存档处于 ChaCha20-Poly1305 密文保护态
+            内存中所有密钥已清零 · 静态存档处于 HKDF-AES-256-GCM 密文保护态
           </p>
         </div>
+
+        {status.pendingSealCount > 0 && (
+          <div className="mb-4 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 flex items-start gap-2">
+            <Archive className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              有 <strong>{status.pendingSealCount}</strong> 个分身在锁库期间关闭，其最新登录态与站点数据已完整保留为「<strong>待封存</strong>」，解锁后即可一键完成加密归档。
+            </span>
+          </div>
+        )}
 
         {error && (
           <div className="mb-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
@@ -150,7 +159,7 @@ export const VaultLockScreen: React.FC<Props> = ({
 
       <div className="mt-6 flex items-center gap-2 text-[11px] text-slate-500">
         <Shield className="w-3.5 h-3.5 text-emerald-500/70" />
-        <span>Air-Gapped Manager UI · 零外网连接 · 4KB 块填充防侧信道分析</span>
+        <span>主进程密钥隔离 · 零外网连接 · 4KB 块填充防侧信道分析</span>
       </div>
     </div>
   );

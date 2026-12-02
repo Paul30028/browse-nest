@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   ChevronDown,
   Copy,
   Eraser,
@@ -20,7 +21,6 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import type { DecryptedVaultPayload } from '../electron/security/vaultManager.ts';
 import { OnboardingWizard } from './components/OnboardingWizard.tsx';
 import { ProfileDrawer } from './components/ProfileDrawer.tsx';
 import { ProxyVaultModal } from './components/ProxyVaultModal.tsx';
@@ -29,8 +29,10 @@ import { VaultLockScreen } from './components/VaultLockScreen.tsx';
 import { formatFingerprintBadge } from './shared/fingerprintPresets.ts';
 import type {
   ActiveSessionRuntime,
-  PrivacyProfile,
-  SavedProxyNode,
+  BrowserEngineKind,
+  CrashResidualItem,
+  PublicPrivacyProfile,
+  PublicVaultView,
   VaultStatusSnapshot,
 } from './shared/types.ts';
 
@@ -50,7 +52,7 @@ function formatRelativeTime(ts?: number): string {
   return `${Math.floor(diffHr / 24)} 天前`;
 }
 
-const ACCENT_RING: Record<PrivacyProfile['accentColor'], string> = {
+const ACCENT_RING: Record<PublicPrivacyProfile['accentColor'], string> = {
   emerald: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
   cyan: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40',
   indigo: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/40',
@@ -60,21 +62,21 @@ const ACCENT_RING: Record<PrivacyProfile['accentColor'], string> = {
 
 export const App: React.FC = () => {
   const [status, setStatus] = useState<VaultStatusSnapshot | null>(null);
-  const [vaultData, setVaultData] = useState<DecryptedVaultPayload | null>(null);
+  const [vaultData, setVaultData] = useState<PublicVaultView | null>(null);
   const [sessions, setSessions] = useState<ActiveSessionRuntime[]>([]);
 
   const [selectedGroup, setSelectedGroup] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [editingProfile, setEditingProfile] = useState<PrivacyProfile | null>(null);
+  const [editingProfile, setEditingProfile] = useState<PublicPrivacyProfile | null>(null);
   const [proxyModalOpen, setProxyModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
 
   const [burnerMenuOpen, setBurnerMenuOpen] = useState(false);
   const [cardMenuId, setCardMenuId] = useState<string | null>(null);
 
-  const [rotateTarget, setRotateTarget] = useState<PrivacyProfile | null>(null);
+  const [rotateTarget, setRotateTarget] = useState<PublicPrivacyProfile | null>(null);
   const [rotateWipeCookies, setRotateWipeCookies] = useState(true);
 
   const [addingGroup, setAddingGroup] = useState(false);
@@ -99,7 +101,6 @@ export const App: React.FC = () => {
     void refreshAll();
     const unsubSessions = window.browseNest.onSessionsChanged((list) => {
       setSessions(list);
-      // Refresh vault sizes when sessions finish sealing
       void window.browseNest.getVaultStatus().then((snap) => {
         setStatus(snap);
         if (snap.unlocked) {
@@ -117,7 +118,6 @@ export const App: React.FC = () => {
     };
   }, [refreshAll]);
 
-  // Global Ctrl+L / Cmd+L Instant Lock Shortcut
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
@@ -137,6 +137,14 @@ export const App: React.FC = () => {
     for (const s of sessions) map.set(s.profileId, s);
     return map;
   }, [sessions]);
+
+  const residualByProfileMap = useMemo(() => {
+    const map = new Map<string, CrashResidualItem>();
+    for (const r of status?.crashResiduals ?? []) {
+      map.set(r.profileId, r);
+    }
+    return map;
+  }, [status]);
 
   const burnerSessions = useMemo(
     () => sessions.filter((s) => s.isBurner),
@@ -220,11 +228,31 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleLaunchBurner = async (proxy?: SavedProxyNode) => {
+  const handleResolveResidual = async (
+    runId: string,
+    action: 'recover_and_seal' | 'shred_discard',
+  ) => {
+    setBannerError('');
+    setBusyIds((prev) => ({ ...prev, [runId]: true }));
+    try {
+      await window.browseNest.resolveCrashResidual(runId, action);
+      await refreshAll();
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : '处理待封存目录失败');
+      await refreshAll();
+    } finally {
+      setBusyIds((prev) => ({ ...prev, [runId]: false }));
+    }
+  };
+
+  const handleLaunchBurner = async (opts?: {
+    engine?: BrowserEngineKind;
+    savedProxyId?: string;
+  }) => {
     setBurnerMenuOpen(false);
     setBannerError('');
     try {
-      await window.browseNest.launchBurner(proxy);
+      await window.browseNest.launchBurner(opts);
     } catch (e) {
       setBannerError(e instanceof Error ? e.message : '启动一次性阅后即焚窗口失败');
     }
@@ -262,7 +290,9 @@ export const App: React.FC = () => {
     await refreshAll();
   };
 
-  const getProxySummary = (p: PrivacyProfile): { text: string; proxied: boolean } => {
+  const getProxySummary = (
+    p: PublicPrivacyProfile,
+  ): { text: string; proxied: boolean } => {
     if (p.network.mode === 'direct') {
       return { text: '本机直连 · WebRTC 已封堵', proxied: false };
     }
@@ -291,7 +321,6 @@ export const App: React.FC = () => {
       {/* Left Sidebar */}
       <aside className="w-60 shrink-0 border-r border-white/10 bg-[#0B101C] flex flex-col justify-between p-4">
         <div className="space-y-6">
-          {/* Brand */}
           <div className="flex items-center justify-between px-1">
             <div className="flex items-center gap-2.5">
               <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
@@ -300,7 +329,7 @@ export const App: React.FC = () => {
               <div>
                 <div className="text-sm font-bold text-white tracking-tight">BrowseNest</div>
                 <div className="text-[10px] text-emerald-400/90 font-medium">
-                  零信任隐私分身舱
+                  零信任双栈隐私舱
                 </div>
               </div>
             </div>
@@ -318,7 +347,6 @@ export const App: React.FC = () => {
             </button>
           </div>
 
-          {/* Groups Navigation */}
           <div className="space-y-1">
             <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
               身份隔离空间
@@ -424,33 +452,30 @@ export const App: React.FC = () => {
           >
             <span className="flex items-center gap-2">
               <Settings className="w-3.5 h-3.5 text-slate-400" />
-              安全、备份与内核设置
+              安全、备份与双内核设置
             </span>
           </button>
 
           <div
             onClick={() => setSettingsModalOpen(true)}
-            className={`mt-2 p-2.5 rounded-xl border text-[11px] cursor-pointer transition ${
-              status.kernelReady
+            className={`mt-2 p-2.5 rounded-xl border text-[11px] cursor-pointer transition space-y-1 ${
+              status.kernelReady || status.firefoxReady
                 ? 'border-emerald-500/25 bg-emerald-500/5 text-emerald-300'
                 : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
             }`}
           >
-            <div className="font-semibold flex items-center gap-1.5">
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  status.kernelReady ? 'bg-emerald-400' : 'bg-rose-400'
-                }`}
-              />
-              {status.kernelReady
-                ? `内核已就绪 (${status.kernelSummary?.version})`
-                : '未关联浏览器内核 · 点击配置'}
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">Chromium:</span>
+              <span className={status.kernelReady ? 'text-emerald-400' : 'text-slate-500'}>
+                {status.kernelReady ? '● 已就绪' : '未绑定'}
+              </span>
             </div>
-            {status.kernelSummary && (
-              <div className="text-[10px] text-slate-400 truncate font-mono mt-0.5">
-                SHA256: {status.kernelSummary.sha256Short}...
-              </div>
-            )}
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">Firefox:</span>
+              <span className={status.firefoxReady ? 'text-orange-300' : 'text-slate-500'}>
+                {status.firefoxReady ? '● 已就绪' : '未绑定'}
+              </span>
+            </div>
           </div>
         </div>
       </aside>
@@ -471,7 +496,6 @@ export const App: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-3">
-            {/* One-Click Burner Split Button */}
             <div
               className="relative flex items-center"
               onClick={(e) => e.stopPropagation()}
@@ -493,22 +517,29 @@ export const App: React.FC = () => {
               </button>
 
               {burnerMenuOpen && (
-                <div className="absolute right-0 top-11 w-64 rounded-xl border border-white/15 bg-slate-900 shadow-2xl p-1.5 z-30">
-                  <div className="px-2.5 py-1.5 text-[10px] text-slate-400 font-semibold">
-                    选择阅后即焚沙盒网络出口
+                <div className="absolute right-0 top-11 w-68 rounded-xl border border-white/15 bg-slate-900 shadow-2xl p-1.5 z-30 space-y-0.5">
+                  <div className="px-2.5 py-1 text-[10px] text-slate-400 font-semibold">
+                    选择阅后即焚引擎与网络出口
                   </div>
                   <button
                     type="button"
-                    onClick={() => handleLaunchBurner()}
+                    onClick={() => handleLaunchBurner({ engine: 'chromium' })}
                     className="w-full text-left px-3 py-2 rounded-lg text-xs text-slate-200 hover:bg-violet-500/20 cursor-pointer"
                   >
-                    ⚡ 本机直连（随机指纹 + 关窗自动粉碎）
+                    ⚡ Chromium 阅后即焚（本机直连）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleLaunchBurner({ engine: 'firefox' })}
+                    className="w-full text-left px-3 py-2 rounded-lg text-xs text-orange-200 hover:bg-violet-500/20 cursor-pointer"
+                  >
+                    🦊 Firefox 阅后即焚（本机直连）
                   </button>
                   {vaultData.proxies.map((px) => (
                     <button
                       key={px.id}
                       type="button"
-                      onClick={() => handleLaunchBurner(px)}
+                      onClick={() => handleLaunchBurner({ savedProxyId: px.id })}
                       className="w-full text-left px-3 py-2 rounded-lg text-xs text-cyan-200 hover:bg-violet-500/20 truncate cursor-pointer"
                     >
                       🌐 经由 {px.name} ({px.protocol.toUpperCase()})
@@ -532,8 +563,8 @@ export const App: React.FC = () => {
           </div>
         </header>
 
-        {/* Alerts: Error & Crash Guard Recovery */}
-        <div className="px-7 pt-4 space-y-3">
+        {/* Alerts: Error & Pending-Seal / Needs-Inspection / External-Alive Recovery */}
+        <div className="px-7 pt-4 space-y-2.5">
           {bannerError && (
             <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200 flex items-center justify-between">
               <span>{bannerError}</span>
@@ -550,41 +581,71 @@ export const App: React.FC = () => {
           {status.crashResiduals.map((res) => (
             <div
               key={res.runId}
-              className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 flex items-center justify-between gap-4"
+              className={`rounded-xl border px-4 py-3 text-xs flex items-center justify-between gap-4 ${
+                res.status === 'running_external'
+                  ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200'
+                  : res.status === 'needs_inspection'
+                    ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                    : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+              }`}
             >
-              <div className="flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                <span>
-                  断电/崩溃保护提醒：检测到分身「<strong>{res.profileName}</strong>」上次异常退出未完成加密封存。
-                </span>
+              <div className="flex items-start gap-2 min-w-0">
+                {res.status === 'pending_seal' ? (
+                  <Archive className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <div className="min-w-0">
+                  <div className="font-bold">
+                    {res.status === 'pending_seal' &&
+                      `[待封存] 分身「${res.profileName}」的登录态与站点数据已完整保留`}
+                    {res.status === 'needs_inspection' &&
+                      `[待核查] 发现未标记或标记受损目录「${res.profileName}」`}
+                    {res.status === 'running_external' &&
+                      `[外部存活运行中] 检测到浏览器窗口「${res.profileName}」仍在运行 (PID: ${res.browserPid ?? '占用中'})`}
+                  </div>
+                  {res.lastError && (
+                    <div className="text-[11px] opacity-85 mt-0.5">{res.lastError}</div>
+                  )}
+                </div>
               </div>
+
               <div className="flex gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await window.browseNest.resolveCrashResidual(
-                      res.runId,
-                      'recover_and_seal',
-                    );
-                    await refreshAll();
-                  }}
-                  className="px-3 py-1 rounded-lg bg-emerald-500 text-slate-950 font-bold cursor-pointer"
-                >
-                  恢复并加密封存
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await window.browseNest.resolveCrashResidual(
-                      res.runId,
-                      'shred_discard',
-                    );
-                    await refreshAll();
-                  }}
-                  className="px-3 py-1 rounded-lg bg-rose-500/25 border border-rose-500/40 text-rose-200 cursor-pointer"
-                >
-                  直接三轮覆写销毁
-                </button>
+                {res.status === 'running_external' ? (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await window.browseNest.rescanCrashResiduals();
+                      await refreshAll();
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-cyan-500 text-slate-950 font-bold cursor-pointer"
+                  >
+                    重新检测窗口状态
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busyIds[res.runId]}
+                      onClick={() => handleResolveResidual(res.runId, 'recover_and_seal')}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      {busyIds[res.runId]
+                        ? '正在流式校验封存...'
+                        : res.status === 'needs_inspection'
+                          ? '恢复为加密分身'
+                          : '立即加密封存'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyIds[res.runId]}
+                      onClick={() => handleResolveResidual(res.runId, 'shred_discard')}
+                      className="px-3 py-1.5 rounded-lg bg-rose-500/25 border border-rose-500/40 text-rose-200 cursor-pointer disabled:opacity-50"
+                    >
+                      放弃更改并粉碎
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           ))}
@@ -592,7 +653,6 @@ export const App: React.FC = () => {
 
         {/* Workspace Scrollable Deck */}
         <div className="flex-1 overflow-y-auto px-7 py-4 space-y-5">
-          {/* Active Burner Sandboxes Strip */}
           {burnerSessions.length > 0 && (
             <div className="space-y-2">
               <div className="text-xs font-semibold text-violet-300 flex items-center gap-1.5">
@@ -633,7 +693,6 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {/* Persistent Encrypted Profiles Grid */}
           {filteredProfiles.length === 0 ? (
             <div className="h-80 rounded-2xl border border-dashed border-white/10 bg-slate-900/25 flex flex-col items-center justify-center text-center p-8">
               <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-3">
@@ -645,7 +704,7 @@ export const App: React.FC = () => {
                   : '没有匹配的隐私分身'}
               </h3>
               <p className="text-xs text-slate-400 max-w-md mt-1.5">
-                创建不同用途的持久隐私分身（如日常检索、网购比价、敏感金融），每个分身拥有完全隔离的硬件指纹、独立加密存档与防泄露隧道。
+                支持创建基于 Chromium 或 Firefox 的独立加密身份舱，自动保护大型 IndexedDB 数据并在锁库关窗时提供零丢失「待封存」守护。
               </p>
               {vaultData.profiles.length === 0 && (
                 <div className="flex gap-3 mt-5">
@@ -673,8 +732,10 @@ export const App: React.FC = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
               {filteredProfiles.map((prof) => {
                 const live = sessionMap.get(prof.id);
+                const pendingResidual = residualByProfileMap.get(prof.id);
                 const isBusy = Boolean(
                   busyIds[prof.id] ||
+                    (pendingResidual && busyIds[pendingResidual.runId]) ||
                     live?.state === 'unsealing' ||
                     live?.state === 'sealing',
                 );
@@ -688,11 +749,12 @@ export const App: React.FC = () => {
                     className={`rounded-2xl border p-5 flex flex-col justify-between transition ${
                       live
                         ? 'border-emerald-500/55 bg-emerald-950/15 shadow-lg shadow-emerald-950/30'
-                        : 'border-white/10 bg-[#0D1424]/90 hover:border-white/20'
+                        : pendingResidual
+                          ? 'border-amber-500/55 bg-amber-950/15'
+                          : 'border-white/10 bg-[#0D1424]/90 hover:border-white/20'
                     }`}
                   >
                     <div>
-                      {/* Card Top */}
                       <div className="flex items-start justify-between gap-2 mb-3">
                         <div className="flex items-center gap-2.5 min-w-0">
                           <div
@@ -701,8 +763,19 @@ export const App: React.FC = () => {
                             {prof.name.slice(0, 1).toUpperCase()}
                           </div>
                           <div className="min-w-0">
-                            <div className="text-sm font-bold text-white truncate">
-                              {prof.name}
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-sm font-bold text-white truncate">
+                                {prof.name}
+                              </span>
+                              <span
+                                className={`text-[10px] px-1.5 py-0.2 rounded font-mono uppercase border ${
+                                  prof.engine === 'firefox'
+                                    ? 'bg-orange-500/15 text-orange-300 border-orange-500/30'
+                                    : 'bg-cyan-500/10 text-cyan-300 border-cyan-500/25'
+                                }`}
+                              >
+                                {prof.engine === 'firefox' ? 'Firefox' : 'Chromium'}
+                              </span>
                             </div>
                             <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
                               <span>#{grpName}</span>
@@ -722,20 +795,27 @@ export const App: React.FC = () => {
                                 ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40'
                                 : live?.state === 'sealing'
                                   ? 'bg-amber-500/20 text-amber-200 border-amber-500/40'
-                                  : 'bg-slate-800/90 text-slate-400 border-white/10'
+                                  : pendingResidual?.status === 'running_external'
+                                    ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40'
+                                    : pendingResidual
+                                      ? 'bg-amber-500/25 text-amber-200 border-amber-500/50'
+                                      : 'bg-slate-800/90 text-slate-400 border-white/10'
                           }`}
                         >
                           {live?.state === 'running'
-                            ? `● 运行中`
+                            ? '● 运行中'
                             : live?.state === 'unsealing'
                               ? '解封自检中...'
                               : live?.state === 'sealing'
-                                ? '加密粉碎中...'
-                                : '已加密休眠'}
+                                ? '校验封存中...'
+                                : pendingResidual?.status === 'running_external'
+                                  ? '● 外部运行中'
+                                  : pendingResidual
+                                    ? '⏳ 待封存'
+                                    : '已加密休眠'}
                         </span>
                       </div>
 
-                      {/* Fingerprint & Shield Specs */}
                       <div className="space-y-1.5 text-xs bg-slate-950/55 rounded-xl p-3 border border-white/5">
                         <div className="text-slate-300 flex items-center justify-between">
                           <span>
@@ -743,7 +823,7 @@ export const App: React.FC = () => {
                             {prof.fingerprint.hardwareConcurrency}核/{prof.fingerprint.deviceMemoryGb}GB
                           </span>
                           <span className="text-[11px] text-emerald-400">
-                            {prof.fingerprint.blockTrackers ? 'MV3 反追踪 · GPC' : '基础加噪'}
+                            {prof.fingerprint.blockTrackers ? '反追踪 · GPC' : '基础加噪'}
                           </span>
                         </div>
                         <div
@@ -780,8 +860,29 @@ export const App: React.FC = () => {
                         >
                           <Square className="w-3.5 h-3.5 fill-current" />
                           {live.state === 'sealing'
-                            ? '正在加密封存并擦除临时目录...'
+                            ? '正在校验新存档并擦除目录...'
                             : '安全关闭并加密封存'}
+                        </button>
+                      ) : pendingResidual ? (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() =>
+                            pendingResidual.status === 'running_external'
+                              ? void window.browseNest.rescanCrashResiduals().then(refreshAll)
+                              : handleResolveResidual(
+                                  pendingResidual.runId,
+                                  'recover_and_seal',
+                                )
+                          }
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition cursor-pointer disabled:opacity-50"
+                        >
+                          <Archive className="w-3.5 h-3.5" />
+                          {pendingResidual.status === 'running_external'
+                            ? '外部窗口存活 · 点击复检'
+                            : isBusy
+                              ? '正在流式校验封存...'
+                              : '立即重试加密封存'}
                         </button>
                       ) : (
                         <>
@@ -887,7 +988,6 @@ export const App: React.FC = () => {
         </div>
       </main>
 
-      {/* Modals & Drawers */}
       {drawerOpen && (
         <ProfileDrawer
           initialProfile={editingProfile}
@@ -895,6 +995,7 @@ export const App: React.FC = () => {
           proxies={vaultData.proxies}
           defaultDoh={vaultData.settings.defaultDohEndpoint}
           hostPlatform={status.hostPlatform}
+          firefoxReady={status.firefoxReady}
           onClose={() => setDrawerOpen(false)}
           onSaved={() => {
             setDrawerOpen(false);
@@ -925,7 +1026,6 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* One-Click Face Swap Confirmation Dialog */}
       {rotateTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
           <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#0C1220] p-6 space-y-4 shadow-2xl">
@@ -944,7 +1044,6 @@ export const App: React.FC = () => {
               />
               <span>
                 <strong>强烈推荐：同时安全粉碎旧 Cookie 与本地存储并轮换文件密钥</strong>
-                （若保留旧网站 Cookie，网站仍可通过既有账号会话将新老指纹关联起来！）
               </span>
             </label>
             <div className="flex justify-end gap-2.5 pt-2">

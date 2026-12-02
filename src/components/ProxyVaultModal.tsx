@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import { Globe, Plus, Trash2, X, Zap } from 'lucide-react';
-import type { ProxyProtocol, SavedProxyNode } from '../shared/types.ts';
+import type { ProxyProtocol, PublicSavedProxyNode } from '../shared/types.ts';
 
 interface Props {
-  proxies: SavedProxyNode[];
+  proxies: PublicSavedProxyNode[];
   onClose: () => void;
   onChanged: () => void;
 }
@@ -30,7 +30,6 @@ function parseProxyQuickString(raw: string): {
         };
       }
     }
-    // Support host:port:user:pass shorthand common among privacy proxy providers
     const parts = trimmed.split(':');
     if (parts.length === 4 && !Number.isNaN(Number(parts[1]))) {
       return {
@@ -98,10 +97,13 @@ export const ProxyVaultModal: React.FC<Props> = ({ proxies, onClose, onChanged }
     }
   };
 
-  const handleProbe = async (px: SavedProxyNode) => {
+  const handleProbe = async (px: PublicSavedProxyNode) => {
     setTestingId(px.id);
     try {
-      await window.browseNest.probeProxy(px, px.id);
+      await window.browseNest.probeProxy({
+        savedProxyId: px.id,
+        updateSavedProxyStatus: true,
+      });
       onChanged();
     } finally {
       setTestingId(null);
@@ -122,7 +124,7 @@ export const ProxyVaultModal: React.FC<Props> = ({ proxies, onClose, onChanged }
             <div>
               <h2 className="text-base font-bold text-white">零知识加密代理节点库</h2>
               <p className="text-xs text-slate-400">
-                所有账密经 Vault DEK 加密存储 · SOCKS5 默认强制远端解析域名杜绝本地 DNS 泄露
+                密码仅驻留安全主进程（界面仅回显脱敏状态）· SOCKS5 默认强制远端 DNS 解析
               </p>
             </div>
           </div>
@@ -211,7 +213,7 @@ export const ProxyVaultModal: React.FC<Props> = ({ proxies, onClose, onChanged }
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="认证密码 (选填)"
+                placeholder="认证密码 (保存后主进程托管，不向界面明文回传)"
                 className="rounded-lg bg-slate-900 border border-white/15 px-2.5 py-1.5 text-xs text-white"
               />
             </div>
@@ -245,7 +247,10 @@ export const ProxyVaultModal: React.FC<Props> = ({ proxies, onClose, onChanged }
                       )}
                     </div>
                     <div className="text-xs font-mono text-slate-400 mt-0.5">
-                      {px.host}:{px.port} {px.username ? '· 账密认证已加密封装' : '· 无密节点'}
+                      {px.host}:{px.port}{' '}
+                      {px.hasPassword
+                        ? `· 账号 ${px.username || '-'} (密码已脱敏保护)`
+                        : '· 无密节点'}
                     </div>
                   </div>
 
